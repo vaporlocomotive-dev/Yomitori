@@ -37,6 +37,11 @@ class PluginAndroidBase : Plugin<Project> {
 
         dependencies {
             coreLibraryDesugaring(libs.android.desugar)
+            constraints {
+                addProvider("implementation", libs.guava) {
+                    because("CVE-2026-102554: upgrade transitive Guava from kotlinx-coroutines-guava")
+                }
+            }
         }
     }
 }
