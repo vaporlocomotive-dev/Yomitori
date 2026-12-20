@@ -16,7 +16,7 @@ from pathlib import Path
 
 DEFAULT_EXPECTED_PACKAGE = "app.yomitori.yakuyomi"
 DEFAULT_EXPECTED_TARGET_SDK = 36
-MODELS_V6_MANIFEST_URL = b"https://raw.githubusercontent.com/hvboq/yomitori-engine/models-v6/models.json"
+MODELS_V6_MANIFEST_URL = b"https://raw.githubusercontent.com/vaporlocomotive-dev/yomitori-engine/models-v6/models.json"
 REQUIRED_DEX_CLASSES = (
     "Lli/joye/yakuyomi/engine/NcnnBackend;",
     "Lmihon/source/aidoku/AixSourceManager;",

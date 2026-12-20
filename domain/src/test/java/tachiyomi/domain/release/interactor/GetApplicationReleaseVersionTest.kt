@@ -111,8 +111,8 @@ class GetApplicationReleaseVersionTest {
         val release = Release(
             version = "v1.9.9",
             info = "older",
-            releaseLink = "https://github.com/hvboq/Yomitori/releases/tag/v1.9.9",
-            downloadLink = "https://github.com/hvboq/Yomitori/releases/download/v1.9.9/app.apk",
+            releaseLink = "https://github.com/vaporlocomotive-dev/Yomitori/releases/tag/v1.9.9",
+            downloadLink = "https://github.com/vaporlocomotive-dev/Yomitori/releases/download/v1.9.9/app.apk",
         )
         coEvery { releaseService.latest(any()) } returns release
 
@@ -122,7 +122,7 @@ class GetApplicationReleaseVersionTest {
                 isPreview = false,
                 commitCount = 0,
                 versionName = "v2.0.0",
-                repository = "hvboq/Yomitori",
+                repository = "vaporlocomotive-dev/Yomitori",
             ),
         )
 
