@@ -642,6 +642,7 @@ class DownloaderPass2IsolationTest {
         val provider = mockProvider {
             every { getSourceDirName(source, any()) } returns "ProtoSource"
             every { getMangaDirName(any(), any()) } answers { firstArg<String>() }
+            every { getValidChapterDirNames(any(), any(), any(), any()) } answers { listOf(firstArg<String>()) }
             every { findSourceDir(source) } returns sourceDir
             every { findMangaDir("Manga A", source) } returns mangaDir
         }
@@ -659,19 +660,56 @@ class DownloaderPass2IsolationTest {
         val savedBytes = seedCache.diskCacheFile.readBytes()
 
         mangaChapters += ch2Dir
-        repeat(8) { attempt ->
-            val attemptDir = File(tempDir, "attempt-$attempt").apply { check(mkdirs()) }
-            File(attemptDir, "dl_index_cache_v4").writeBytes(savedBytes)
-            val cache = newDownloadCache(
-                cacheDir = attemptDir,
+
+        // Part A: deterministic proof that a delayed disk-cache restore cannot clobber addChapter("ch2").
+        val delayedDir = File(tempDir, "delayed").apply { check(mkdirs()) }
+        val delayedInit = MutableStateFlow(false)
+        try {
+            val delayedCache = newDownloadCache(
+                cacheDir = delayedDir,
                 rootDir = rootDir,
                 sources = listOf(source),
                 provider = provider,
+                initialized = delayedInit,
             )
-            cache.addChapter("ch2", mangaDir, manga, publishedChapter = ch2Dir)
-            // Wait long enough for init restoreDiskCache to run on Dispatchers.IO.
-            kotlinx.coroutines.delay(50)
-            assertEquals(1, cache.getTotalDownloadCount())
+            delayedCache.addChapter("ch2", mangaDir, manga, publishedChapter = ch2Dir)
+            File(delayedDir, "dl_index_cache_v4").writeBytes(savedBytes)
+            delayedCache.restoreFromDiskCacheIfUnmutated()
+            assertTrue(delayedCache.isChapterDownloaded("ch2", null, "/ch2", "Manga A", 7L, skipCache = false))
+            assertFalse(delayedCache.isChapterDownloaded("ch1", null, "/ch1", "Manga A", 7L, skipCache = false))
+            assertEquals(1, delayedCache.getTotalDownloadCount())
+        } finally {
+            delayedInit.value = true
+        }
+
+        // Part B: concurrent constructor init + addChapter stress loop.
+        repeat(8) { attempt ->
+            val attemptDir = File(tempDir, "attempt-$attempt").apply { check(mkdirs()) }
+            File(attemptDir, "dl_index_cache_v4").writeBytes(savedBytes)
+            val initialized = MutableStateFlow(false)
+            try {
+                val cache = newDownloadCache(
+                    cacheDir = attemptDir,
+                    rootDir = rootDir,
+                    sources = listOf(source),
+                    provider = provider,
+                    initialized = initialized,
+                )
+                cache.addChapter("ch2", mangaDir, manga, publishedChapter = ch2Dir)
+                cache.restoreFromDiskCacheIfUnmutated()
+                assertTrue(cache.isChapterDownloaded("ch2", null, "/ch2", "Manga A", 7L, skipCache = false))
+                val ch1RestoredBeforeMutation = cache.isChapterDownloaded(
+                    "ch1",
+                    null,
+                    "/ch1",
+                    "Manga A",
+                    7L,
+                    skipCache = false,
+                )
+                assertEquals(if (ch1RestoredBeforeMutation) 2 else 1, cache.getTotalDownloadCount())
+            } finally {
+                initialized.value = true
+            }
         }
     }
 

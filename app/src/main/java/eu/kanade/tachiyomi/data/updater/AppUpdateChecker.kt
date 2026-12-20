@@ -36,9 +36,9 @@ class AppUpdateChecker {
 
 val GITHUB_REPO: String by lazy {
     if (isPreviewBuildType) {
-        "hvboq/Yomitori"
+        "vaporlocomotive-dev/Yomitori"
     } else {
-        "hvboq/Yomitori"
+        "vaporlocomotive-dev/Yomitori"
     }
 }
 

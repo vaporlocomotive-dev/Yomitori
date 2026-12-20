@@ -72,10 +72,11 @@ jobs:
       apk_sha256: ${{ steps.verify.outputs.apk_sha256 }}
       cert_sha256: ${{ steps.verify.outputs.cert_sha256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate release metadata and clean tree
         id: meta
@@ -198,13 +199,13 @@ jobs:
           echo "Runner: ${RUNNER_NAME:-unknown}"
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: platform-tools
 
@@ -220,7 +221,7 @@ jobs:
           df -h || true
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
@@ -312,7 +313,7 @@ jobs:
           CERT_ARGS=()
           if [ -n "$EXPECTED_CERT_VAR" ]; then
             CERT_ARGS=(--expected-cert-sha256 "$EXPECTED_CERT_VAR")
-          elif [ "${{ github.repository }}" = "vaporlocomotive-dev/Yomitori" ] || [ "${{ github.repository }}" = "hvboq/Yomitori" ]; then
+          elif [ "${{ github.repository }}" = "vaporlocomotive-dev/Yomitori" ]; then
             CERT_ARGS=(--expected-cert-sha256 "7f684b9845ce2e6145bcd0fe03b98227e8b9e5330dbaf0aef98143e5c62d2324")
           fi
 
@@ -341,7 +342,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Upload release APK workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yomitori-${{ steps.meta.outputs.version_name }}-release-apk
           path: |
@@ -351,7 +352,7 @@ jobs:
           retention-days: 90
 
       - name: Upload native debug symbols and R8 mapping artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yomitori-${{ steps.meta.outputs.version_name }}-debug-symbols-and-mapping
           path: |
@@ -367,14 +368,14 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.app_sha }}
           sparse-checkout: .github/release-notes
           persist-credentials: false
 
       - name: Download verified release APK artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yomitori-${{ needs.release.outputs.version_name }}-release-apk
           path: ${{ runner.temp }}/release-assets

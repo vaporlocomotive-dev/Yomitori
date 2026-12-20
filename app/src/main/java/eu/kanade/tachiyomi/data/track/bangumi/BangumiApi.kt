@@ -190,7 +190,8 @@ class BangumiApi(
 
         private const val APP_JSON = "application/json"
         private val userAgent =
-            "hvboq/Yomitori/v${BuildConfig.VERSION_NAME} (Android) (https://github.com/hvboq/Yomitori)"
+            "vaporlocomotive-dev/Yomitori/v${BuildConfig.VERSION_NAME} (Android) " +
+                "(https://github.com/vaporlocomotive-dev/Yomitori)"
 
         private val oauthState = OAuthState()
 

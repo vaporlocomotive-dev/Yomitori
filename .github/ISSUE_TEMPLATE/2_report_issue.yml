@@ -1,5 +1,5 @@
 name: 🐞 Issue report
-description: Report an issue in Yakuyomi
+description: Report an issue in Yomitori
 labels: [bug]
 body:
   - type: textarea
@@ -50,8 +50,8 @@ body:
   - type: input
     id: mihon-version
     attributes:
-      label: Yakuyomi version
-      description: You can find your Yakuyomi version in **More → About**.
+      label: Yomitori version
+      description: You can find your Yomitori version in **More → About**.
       placeholder: |
         Example: "0.23.0"
     validations:
@@ -94,11 +94,11 @@ body:
           required: true
         - label: I have written a short but informative title.
           required: true
-        - label: I have updated the app to the [latest release](https://github.com/joyeli/Yakuyomi/releases/latest).
+        - label: I have updated the app to the [latest release](https://github.com/vaporlocomotive-dev/Yomitori/releases/latest).
           required: true
         - label: If it's about translation or night reading, I have turned on the diagnostic log (**Settings → Advanced**), reproduced the problem, and attached the shared log (it never contains API keys).
           required: false
         - label: I have filled out all of the requested information in this form, including specific version numbers.
           required: true
-        - label: I understand that **Yakuyomi does not have or fix any extensions**, and I **will not receive help** for any issues related to sources or extensions.
+        - label: I understand that **Yomitori does not have or fix any extensions**, and I **will not receive help** for any issues related to sources or extensions.
           required: true

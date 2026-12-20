@@ -126,33 +126,37 @@ class DownloadCache(
     init {
         // Attempt to read cache file
         scope.launch {
-            rootDownloadsDirMutex.withLock {
-                if (mutatedSinceInit || lastRenew != 0L) return@withLock
-                try {
-                    if (diskCacheFile.exists()) {
-                        val diskCache = diskCacheFile.inputStream().use {
-                            ProtoBuf.decodeFromByteArray<RootDirectory>(it.readBytes())
-                        }
-                        if (mutatedSinceInit || lastRenew != 0L) return@withLock
-                        // Old content-blind indexes and indexes from another storage root must
-                        // never establish DOWNLOADED. Even a current index is only a list of
-                        // candidates: body files can have disappeared while the app was closed.
-                        restoreDiskCache(diskCache)?.let {
-                            rootDownloadsDir = it
-                            lastRenew = System.currentTimeMillis()
-                        }
-                    }
-                } catch (e: Throwable) {
-                    if (e is CancellationException || e is Error) throw e
-                    logcat(LogPriority.ERROR, e) { "Failed to initialize from disk cache" }
-                    diskCacheFile.delete()
-                }
-            }
+            restoreFromDiskCacheIfUnmutated()
         }
 
         storageManager.changes
             .onEach { invalidateCache() }
             .launchIn(scope)
+    }
+
+    internal suspend fun restoreFromDiskCacheIfUnmutated() {
+        rootDownloadsDirMutex.withLock {
+            if (mutatedSinceInit || lastRenew != 0L) return@withLock
+            try {
+                if (diskCacheFile.exists()) {
+                    val diskCache = diskCacheFile.inputStream().use {
+                        ProtoBuf.decodeFromByteArray<RootDirectory>(it.readBytes())
+                    }
+                    if (mutatedSinceInit || lastRenew != 0L) return@withLock
+                    // Old content-blind indexes and indexes from another storage root must
+                    // never establish DOWNLOADED. Even a current index is only a list of
+                    // candidates: body files can have disappeared while the app was closed.
+                    restoreDiskCache(diskCache)?.let {
+                        rootDownloadsDir = it
+                        lastRenew = System.currentTimeMillis()
+                    }
+                }
+            } catch (e: Throwable) {
+                if (e is CancellationException || e is Error) throw e
+                logcat(LogPriority.ERROR, e) { "Failed to initialize from disk cache" }
+                diskCacheFile.delete()
+            }
+        }
     }
 
     /**

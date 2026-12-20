@@ -353,7 +353,7 @@ class ModelDownloadManager internal constructor(
 
     private companion object {
         const val MANIFEST_URL =
-            "https://raw.githubusercontent.com/hvboq/yomitori-engine/models-v6/models.json"
+            "https://raw.githubusercontent.com/vaporlocomotive-dev/yomitori-engine/models-v6/models.json"
 
         /** 引擎 [ModelDownloader] 的 HTTP 失敗訊息格式：`HTTP <狀態碼>`。 */
         val HTTP_STATUS = Regex("""HTTP (\d+)""")

@@ -2,7 +2,7 @@
 
 기기 내 OCR과 한국어 식자를 지원하는 Android 만화 리더입니다. [Yakuyomi](https://github.com/joyeli/Yakuyomi)와 [Mihon](https://github.com/mihonapp/mihon)을 기반으로 합니다.
 
-[APK 다운로드](https://github.com/hvboq/Yomitori/releases) · [빌드 안내](docs/BUILDING.md) · [번역 엔진](https://github.com/hvboq/yomitori-engine)
+[APK 다운로드](https://github.com/vaporlocomotive-dev/Yomitori/releases) · [빌드 안내](docs/BUILDING.md) · [번역 엔진](https://github.com/vaporlocomotive-dev/yomitori-engine)
 
 ## 주요 기능
 
@@ -16,7 +16,7 @@
 
 ## 시작하기
 
-1. [Releases](https://github.com/hvboq/Yomitori/releases)에서 ARM64 APK를 설치합니다. Android 8.0(API 26) 이상이 필요하며, 기기 내 추론은 ARM64를 대상으로 합니다.
+1. [Releases](https://github.com/vaporlocomotive-dev/Yomitori/releases)에서 ARM64 APK를 설치합니다. Android 8.0(API 26) 이상이 필요하며, 기기 내 추론은 ARM64를 대상으로 합니다.
 2. 번역 설정에서 필요한 OCR·이미지 처리 모델을 다운로드하거나 준비한 모델 폴더를 선택합니다. 모델 가중치는 APK에 포함되지 않습니다.
 3. 사용할 번역 서버의 API base URL, 모델, 필요한 경우 API 키를 입력합니다. 개인 서버 주소·키·모델은 기본값으로 제공하지 않습니다.
 4. 소스를 탐색하거나 로컬 작품을 열고, 리더의 **이 페이지 번역**을 사용합니다. 자동 번역은 번역 설정에서 켤 수 있습니다.
@@ -38,11 +38,11 @@ OCR은 일부 글자를 놓치거나 잘못 읽을 수 있고, 번역 품질과 
 현재 소스 버전은 `0.23.0-yomitori.62`(`versionCode 128`)입니다. 하위 모듈을 포함해 복제해야 합니다.
 
 ```sh
-git clone --recurse-submodules https://github.com/hvboq/Yomitori.git
+git clone --recurse-submodules https://github.com/vaporlocomotive-dev/Yomitori.git
 cd Yomitori
 ```
 
-[빌드 안내](docs/BUILDING.md)에 환경 준비, 검사, 자체 서명 APK 생성 방법이 있습니다. 엔진은 `yakuyomi-engine/` 경로의 [별도 저장소](https://github.com/hvboq/yomitori-engine)이며, 내부의 [yakuyomi-nightread](https://github.com/joyeli/yakuyomi-nightread)도 하위 모듈로 유지합니다.
+[빌드 안내](docs/BUILDING.md)에 환경 준비, 검사, 자체 서명 APK 생성 방법이 있습니다. 엔진은 `yakuyomi-engine/` 경로의 [별도 저장소](https://github.com/vaporlocomotive-dev/yomitori-engine)이며, 내부의 [yakuyomi-nightread](https://github.com/joyeli/yakuyomi-nightread)도 하위 모듈로 유지합니다.
 
 이 프로젝트는 Mihon의 리더, Yakuyomi의 통합 기능과 엔진, [manga-image-translator](https://github.com/zyddnys/manga-image-translator)의 번역·모델 기반 작업, [NCNN](https://github.com/Tencent/ncnn)을 바탕으로 합니다. 내장 Hitomi 구현에는 Aidoku 커뮤니티 소스에서 유래한 코드가 포함되어 있습니다.
 
@@ -56,6 +56,6 @@ Use **Translate this page** in the reader, or enable translation while reading. 
 
 Originals are preserved before replacement, with original comparison, processing records, cancellation and retry support. Online cached results are subject to cache eviction. OCR and translation quality vary, and processing speed depends on the device, models and server.
 
-Download an ARM64 APK from [Releases](https://github.com/hvboq/Yomitori/releases). Android 8.0+ is required. Models are downloaded separately. See [BUILDING](docs/BUILDING.md) to build from source; clone recursively to include both engine and night-reading submodules. Upstream licenses and attribution remain in the files linked above.
+Download an ARM64 APK from [Releases](https://github.com/vaporlocomotive-dev/Yomitori/releases). Android 8.0+ is required. Models are downloaded separately. See [BUILDING](docs/BUILDING.md) to build from source; clone recursively to include both engine and night-reading submodules. Upstream licenses and attribution remain in the files linked above.
 
 Public builds leave application credentials for Bangumi, Hikka, Kitsu and Shikimori blank, so those optional trackers are disabled. Reading, on-device OCR and translation through your own configured LLM endpoint remain supported. The build guide explains how to configure your own tracker application credentials.

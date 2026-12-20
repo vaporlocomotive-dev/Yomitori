@@ -23,7 +23,7 @@ Install Android SDK command-line tools and platform-tools through Android Studio
 ## Clone and prepare
 
 ```sh
-git clone --recurse-submodules https://github.com/hvboq/Yomitori.git
+git clone --recurse-submodules https://github.com/vaporlocomotive-dev/Yomitori.git
 cd Yomitori
 ```
 
