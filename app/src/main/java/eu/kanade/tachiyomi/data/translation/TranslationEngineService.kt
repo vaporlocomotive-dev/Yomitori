@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import li.joye.yakuyomi.engine.AidokuReadingDirection
 import li.joye.yakuyomi.engine.EngineRuntimeDiagnosticsApi
 import li.joye.yakuyomi.engine.InternalEngineApi
 import li.joye.yakuyomi.engine.OcrSelectionDiagnostics
@@ -267,12 +268,23 @@ class TranslationEngineService(private val context: Context) {
     suspend fun translatePage(src: Bitmap, methodRaw: String): PageResult =
         translatePage(src, methodRaw, null)
 
-    internal suspend fun translatePage(src: Bitmap, methodRaw: String, key: MangaGlossaryKey?): PageResult =
+    internal suspend fun translatePage(
+        src: Bitmap,
+        methodRaw: String,
+        key: MangaGlossaryKey?,
+        readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
+    ): PageResult =
         executePage(src, methodRaw, "translatePage", key) { engine, options ->
             if (!options.isEmpty() && engine.translationContext(options) == null) {
                 PageRequest.unavailable()
             } else {
-                PageRequest.Run(null, false, options, engine) { engine.translatePage(src, options) }
+                PageRequest.Run(null, false, options, engine) {
+                    if (engine is Pipeline) {
+                        engine.translatePageWithReadingDirection(src, options, readingDirection)
+                    } else {
+                        engine.translatePage(src, options)
+                    }
+                }
             }
         }.result
 
@@ -289,10 +301,17 @@ class TranslationEngineService(private val context: Context) {
         analysis: PageAnalysis,
         methodRaw: String,
         key: MangaGlossaryKey?,
+        readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
     ): PageResult =
         executePage(src, methodRaw, "resumePage", key) { engine, options ->
             if (options.isEmpty()) {
-                PageRequest.Run(null, false, options, engine) { engine.resumePage(src, analysis) }
+                PageRequest.Run(null, false, options, engine) {
+                    if (engine is Pipeline) {
+                        engine.resumePageWithReadingDirection(src, analysis, options, readingDirection)
+                    } else {
+                        engine.resumePage(src, analysis)
+                    }
+                }
             } else {
                 PageRequest.unavailable()
             }
@@ -319,6 +338,24 @@ class TranslationEngineService(private val context: Context) {
         methodRaw: String,
         chapterSetup: ChapterModelSetup? = null,
         key: MangaGlossaryKey?,
+    ): StoredPageResult = translateStoredPageWithReadingDirection(
+        src,
+        savedAnalysis,
+        savedContextPayload,
+        methodRaw,
+        chapterSetup,
+        key,
+        AidokuReadingDirection.RIGHT_TO_LEFT,
+    )
+
+    internal suspend fun translateStoredPageWithReadingDirection(
+        src: Bitmap,
+        savedAnalysis: PageAnalysis?,
+        savedContextPayload: String?,
+        methodRaw: String,
+        chapterSetup: ChapterModelSetup? = null,
+        key: MangaGlossaryKey?,
+        readingDirection: AidokuReadingDirection,
     ): StoredPageResult {
         // Validate before ensureEngine's native warm-up, without reading preferences separately.
         val savedContext = try {
@@ -345,7 +382,13 @@ class TranslationEngineService(private val context: Context) {
                 val restarted = savedAnalysis != null && savedContext != context
                 PageRequest.Run(payload, restarted, options, engine) {
                     diagnosticCapture?.observeStoredPageInput(src, savedAnalysis != null && !restarted)
-                    if (savedAnalysis != null && !restarted) {
+                    if (engine is Pipeline) {
+                        if (savedAnalysis != null && !restarted) {
+                            engine.resumePageWithReadingDirection(src, savedAnalysis, options, readingDirection)
+                        } else {
+                            engine.translatePageWithReadingDirection(src, options, readingDirection)
+                        }
+                    } else if (savedAnalysis != null && !restarted) {
                         engine.resumePage(src, savedAnalysis, options)
                     } else {
                         engine.translatePage(src, options)
@@ -593,6 +636,7 @@ class TranslationEngineService(private val context: Context) {
             }
             // 去字法照呼叫端傳入（佇列逐章帶來的去字法），其餘參數（語言/緒數/排版…）照使用者設定。
             val cfg = TranslationEngineConfig.buildEngineConfig(preferences, methodRaw)
+            val fallbackApiKey = fallbackApiKeyFor(preferences)
             TraceLog.log("svc", "ensureEngine.create.start")
             val built = diagnosticCapture?.ocrSelection?.let { selection ->
                 Yakuyomi.createWithOcrSelectionDiagnostics(
@@ -602,7 +646,13 @@ class TranslationEngineService(private val context: Context) {
                     selection,
                     cfg,
                 )
-            } ?: Yakuyomi.create(bundle.models, bundle.alphabet, preferences.activeApiKey(), cfg)
+            } ?: Yakuyomi.createWithFallbackApiKey(
+                bundle.models,
+                bundle.alphabet,
+                preferences.activeApiKey(),
+                fallbackApiKey,
+                cfg,
+            )
             TraceLog.log("svc", "ensureEngine.create.done")
             engine = built
             // The owner is already registered so cancellation/fatal observer signals close it
@@ -662,12 +712,19 @@ class TranslationEngineService(private val context: Context) {
      * 日後在 buildEngineConfig 加讀任何 pref，**同時**在 [EngineConfigMapping.signatureFields] 加一行
      * （EngineConfigMappingTest 會擋）。
      */
+    private fun fallbackApiKeyFor(preferences: TranslationPreferences): String? {
+        if (!preferences.fallbackEnabled.get()) return null
+        val fbProvider = preferences.fallbackProvider.get().ifBlank { preferences.provider.get() }
+        return preferences.apiKeyFor(fbProvider).get()
+    }
+
     private fun configSignature(methodRaw: String, preferences: TranslationPreferences): String =
         // NUL 分隔避免相鄰欄位串接後碰撞
         (
             listOf(
                 signatureMethod(methodRaw),
                 preferences.activeApiKey(),
+                fallbackApiKeyFor(preferences).orEmpty(),
             ) + settingsFields(preferences)
             ).joinToString("\u0000")
 

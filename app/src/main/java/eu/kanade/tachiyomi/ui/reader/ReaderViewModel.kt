@@ -34,6 +34,7 @@ import eu.kanade.tachiyomi.data.translation.PageProcessingReason
 import eu.kanade.tachiyomi.data.translation.PageTranslator
 import eu.kanade.tachiyomi.data.translation.ReaderLoaderKind
 import eu.kanade.tachiyomi.data.translation.ReaderLocationDiagnostic
+import eu.kanade.tachiyomi.data.translation.ReadingDirectionMapping
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.data.translation.TranslationManager
@@ -3315,6 +3316,10 @@ class ReaderViewModel @JvmOverloads constructor(
                     manga.toGlossaryKey(),
                     pageFileName,
                     method,
+                    ReadingDirectionMapping.fromFlags(
+                        manga.readingMode.toInt(),
+                        readerPreferences.defaultReadingMode.get(),
+                    ),
                 )
                 when (outcome.result) {
                     PageTranslator.SinglePageResult.TRANSLATED -> {

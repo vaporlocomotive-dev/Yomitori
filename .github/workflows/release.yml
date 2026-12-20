@@ -13,17 +13,64 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: app-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Verify, build, sign, and publish ARM64 release
+  pick-runner:
+    name: Select Runner
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - name: Pick main-pc isolated runner (fallback to ubuntu-latest)
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "RUNNER_CHECK_TOKEN not set; falling back to ubuntu-latest"
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          online="$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/orgs/vaporlocomotive-dev/actions/runners" \
+            | jq '[.runners[] | select(.status == "online" and ((.labels | map(.name)) | (index("main-pc") != null and index("isolated") != null)))] | length' 2>/dev/null || echo 0)"
+          echo "main-pc isolated online runners: ${online:-0}"
+          if [ "${online:-0}" -gt 0 ]; then
+            echo 'runner=["self-hosted","main-pc","isolated"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    name: Verify, build, and sign ARM64 release
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
+    permissions:
+      contents: read
     timeout-minutes: 60
+    outputs:
+      version_code: ${{ steps.meta.outputs.version_code }}
+      version_name: ${{ steps.meta.outputs.version_name }}
+      tag: ${{ steps.meta.outputs.tag }}
+      app_sha: ${{ steps.meta.outputs.app_sha }}
+      app_short_sha: ${{ steps.meta.outputs.app_short_sha }}
+      engine_sha: ${{ steps.meta.outputs.engine_sha }}
+      nightread_sha: ${{ steps.meta.outputs.nightread_sha }}
+      apk_name: ${{ steps.meta.outputs.apk_name }}
+      runner_name: ${{ steps.meta.outputs.runner_name }}
+      apk_size: ${{ steps.verify.outputs.apk_size }}
+      apk_sha256: ${{ steps.verify.outputs.apk_sha256 }}
+      cert_sha256: ${{ steps.verify.outputs.cert_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,6 +125,7 @@ jobs:
             echo "engine_sha=${ENGINE_SHA}"
             echo "nightread_sha=${NIGHTREAD_SHA}"
             echo "apk_name=Yomitori-${VERSION_NAME}-arm64-release.apk"
+            echo "runner_name=${RUNNER_NAME:-unknown}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Validate signing secrets are configured
@@ -96,6 +144,59 @@ jobs:
           done
           echo "All four signing secrets are present."
 
+      - name: Ensure minimal runner prerequisites
+        run: |
+          set -euo pipefail
+          missing=()
+          for tool in unzip curl python3 tar; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              missing+=("$tool")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Missing tools: ${missing[*]}"
+            if command -v apt-get >/dev/null 2>&1; then
+              if [ "$(id -u)" -eq 0 ]; then
+                apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unzip curl ca-certificates python3
+              elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+                sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unzip curl ca-certificates python3
+              else
+                echo "Cannot install missing tools without root/passwordless sudo: ${missing[*]}" >&2
+                exit 1
+              fi
+            else
+              echo "apt-get unavailable; cannot install missing tools: ${missing[*]}" >&2
+              exit 1
+            fi
+          fi
+
+          echo "=== Disk usage before SDK setup ==="
+          df -h || true
+
+          if [ -z "${ANDROID_HOME:-}" ] || ! mkdir -p "$ANDROID_HOME" 2>/dev/null || [ ! -w "$ANDROID_HOME" ]; then
+            SDK_DIR=""
+            BEST_AVAIL=0
+            for candidate in "${HOME}/android-sdk" "/opt/android-sdk" "${RUNNER_TEMP}/android-sdk"; do
+              parent="$(dirname "$candidate")"
+              if mkdir -p "$parent" 2>/dev/null && [ -w "$parent" ]; then
+                avail="$(df -Pk "$parent" 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
+                echo "Candidate $candidate (avail=${avail} KiB)"
+                if [ "${avail:-0}" -gt "$BEST_AVAIL" ]; then
+                  BEST_AVAIL="$avail"
+                  SDK_DIR="$candidate"
+                fi
+              fi
+            done
+            SDK_DIR="${SDK_DIR:-${RUNNER_TEMP}/android-sdk}"
+            mkdir -p "$SDK_DIR"
+            echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "$GITHUB_ENV"
+            echo "Using writable ANDROID_HOME=${SDK_DIR} (avail=${BEST_AVAIL} KiB)"
+          elif [ -z "${ANDROID_SDK_ROOT:-}" ]; then
+            echo "ANDROID_SDK_ROOT=${ANDROID_HOME}" >> "$GITHUB_ENV"
+          fi
+          echo "Runner: ${RUNNER_NAME:-unknown}"
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -108,7 +209,15 @@ jobs:
           packages: platform-tools
 
       - name: Install NDK, CMake, and build-tools
-        run: yes | sdkmanager "ndk;28.2.13676358" "cmake;3.22.1" "build-tools;36.0.0"
+        run: |
+          set -euo pipefail
+          { yes || true; } | sdkmanager "cmake;3.22.1"
+          rm -rf "${ANDROID_HOME}/.temp"
+          { yes || true; } | sdkmanager "build-tools;36.0.0"
+          rm -rf "${ANDROID_HOME}/.temp"
+          { yes || true; } | sdkmanager "ndk;28.2.13676358"
+          rm -rf "${ANDROID_HOME}/.temp"
+          df -h || true
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -203,7 +312,7 @@ jobs:
           CERT_ARGS=()
           if [ -n "$EXPECTED_CERT_VAR" ]; then
             CERT_ARGS=(--expected-cert-sha256 "$EXPECTED_CERT_VAR")
-          elif [ "${{ github.repository }}" = "hvboq/Yomitori" ]; then
+          elif [ "${{ github.repository }}" = "vaporlocomotive-dev/Yomitori" ] || [ "${{ github.repository }}" = "hvboq/Yomitori" ]; then
             CERT_ARGS=(--expected-cert-sha256 "7f684b9845ce2e6145bcd0fe03b98227e8b9e5330dbaf0aef98143e5c62d2324")
           fi
 
@@ -250,20 +359,40 @@ jobs:
             app/build/outputs/mapping/release/mapping.txt
           retention-days: 90
 
+  publish:
+    name: Publish GitHub Release
+    needs: release
+    if: github.ref_type == 'tag' || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.app_sha }}
+          sparse-checkout: .github/release-notes
+          persist-credentials: false
+
+      - name: Download verified release APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: yomitori-${{ needs.release.outputs.version_name }}-release-apk
+          path: ${{ runner.temp }}/release-assets
+
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag' || inputs.publish_release == true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
-          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
-          APP_SHA: ${{ steps.meta.outputs.app_sha }}
-          ENGINE_SHA: ${{ steps.meta.outputs.engine_sha }}
-          NIGHTREAD_SHA: ${{ steps.meta.outputs.nightread_sha }}
-          APK_NAME: ${{ steps.meta.outputs.apk_name }}
-          APK_SIZE: ${{ steps.verify.outputs.apk_size }}
-          APK_SHA256: ${{ steps.verify.outputs.apk_sha256 }}
-          CERT_SHA256: ${{ steps.verify.outputs.cert_sha256 }}
+          TAG: ${{ needs.release.outputs.tag }}
+          VERSION_CODE: ${{ needs.release.outputs.version_code }}
+          VERSION_NAME: ${{ needs.release.outputs.version_name }}
+          APP_SHA: ${{ needs.release.outputs.app_sha }}
+          ENGINE_SHA: ${{ needs.release.outputs.engine_sha }}
+          NIGHTREAD_SHA: ${{ needs.release.outputs.nightread_sha }}
+          APK_NAME: ${{ needs.release.outputs.apk_name }}
+          APK_SIZE: ${{ needs.release.outputs.apk_size }}
+          APK_SHA256: ${{ needs.release.outputs.apk_sha256 }}
+          CERT_SHA256: ${{ needs.release.outputs.cert_sha256 }}
+          RUNNER_BUILT: ${{ needs.release.outputs.runner_name }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -273,6 +402,11 @@ jobs:
           fi
 
           RELEASE_DIR="$RUNNER_TEMP/release-assets"
+          (
+            cd "$RELEASE_DIR"
+            sha256sum -c SHA256SUMS.txt
+          )
+
           NOTES_PATH="$RUNNER_TEMP/release-notes.md"
           CURATED_NOTES=".github/release-notes/${TAG}.md"
 
@@ -284,6 +418,7 @@ jobs:
 
           ### 빌드 출처 및 무결성 (GitHub Actions)
 
+          - **빌드 러너**: \`${RUNNER_BUILT}\`
           - **앱 커밋**: \`${APP_SHA}\`
           - **엔진 커밋**: \`${ENGINE_SHA}\` (모델 태그 \`models-v6\` 유지)
           - **Nightread 커밋**: \`${NIGHTREAD_SHA}\`
@@ -301,6 +436,7 @@ jobs:
             cat > "$NOTES_PATH" <<EOF
           Yomitori \`${VERSION_NAME}\` (\`versionCode ${VERSION_CODE}\`) 공개 배포입니다.
 
+          - **빌드 러너**: \`${RUNNER_BUILT}\`
           - **앱 커밋**: \`${APP_SHA}\`
           - **엔진 커밋**: \`${ENGINE_SHA}\` (모델 태그 \`models-v6\` 유지)
           - **Nightread 커밋**: \`${NIGHTREAD_SHA}\`
@@ -320,15 +456,16 @@ jobs:
       - name: Write job summary
         if: always()
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
-          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
-          APP_SHA: ${{ steps.meta.outputs.app_sha }}
-          ENGINE_SHA: ${{ steps.meta.outputs.engine_sha }}
-          APK_NAME: ${{ steps.meta.outputs.apk_name }}
-          APK_SIZE: ${{ steps.verify.outputs.apk_size }}
-          APK_SHA256: ${{ steps.verify.outputs.apk_sha256 }}
-          CERT_SHA256: ${{ steps.verify.outputs.cert_sha256 }}
+          TAG: ${{ needs.release.outputs.tag }}
+          VERSION_CODE: ${{ needs.release.outputs.version_code }}
+          VERSION_NAME: ${{ needs.release.outputs.version_name }}
+          APP_SHA: ${{ needs.release.outputs.app_sha }}
+          ENGINE_SHA: ${{ needs.release.outputs.engine_sha }}
+          APK_NAME: ${{ needs.release.outputs.apk_name }}
+          APK_SIZE: ${{ needs.release.outputs.apk_size }}
+          APK_SHA256: ${{ needs.release.outputs.apk_sha256 }}
+          CERT_SHA256: ${{ needs.release.outputs.cert_sha256 }}
+          RUNNER_BUILT: ${{ needs.release.outputs.runner_name }}
         run: |
           {
             echo "### Yomitori Release Summary"
@@ -337,6 +474,7 @@ jobs:
             echo "|---|---|"
             echo "| Tag | \`${TAG}\` |"
             echo "| Version | \`${VERSION_NAME}\` (\`${VERSION_CODE}\`) |"
+            echo "| Runner | \`${RUNNER_BUILT}\` |"
             echo "| App SHA | \`${APP_SHA}\` |"
             echo "| Engine SHA | \`${ENGINE_SHA}\` |"
             echo "| APK | \`${APK_NAME}\` (\`${APK_SIZE}\` bytes) |"

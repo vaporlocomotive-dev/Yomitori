@@ -303,6 +303,26 @@ class TranslationPreferences(
      */
     val thinking = preferenceStore.getBoolean("translation_thinking", false)
 
+    // —— Aidoku V2 翻譯協定 / 重試 / 備援模型（預設維持舊行為，不影響既有測試契約）——
+
+    val aidokuProtocol = preferenceStore.getBoolean("translation_aidoku_protocol", false)
+
+    val sendPageImage = preferenceStore.getBoolean("translation_send_page_image", false)
+
+    val apiProtocol = preferenceStore.getString("translation_api_protocol", "chat_completions")
+
+    val retryCount = preferenceStore.getInt("translation_retry_count", 0)
+
+    val fallbackEnabled = preferenceStore.getBoolean("translation_fallback_enabled", false)
+
+    val fallbackProvider = preferenceStore.getString("translation_fallback_provider", "")
+
+    val fallbackModel = preferenceStore.getString("translation_fallback_model", "")
+
+    val fallbackApiBase = preferenceStore.getString("translation_fallback_api_base", "")
+
+    val fallbackRetryCount = preferenceStore.getInt("translation_fallback_retry_count", 0)
+
     companion object {
         // Yomitori defaults differ from the engine; Chinese few-shot selection uses TRAD_CHINESE_LANG.
         /** Default translation target for this app. */

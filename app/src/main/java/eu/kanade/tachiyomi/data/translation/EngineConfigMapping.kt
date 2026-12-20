@@ -4,6 +4,7 @@ import li.joye.yakuyomi.engine.DetectorConfig
 import li.joye.yakuyomi.engine.EngineConfig
 import li.joye.yakuyomi.engine.EngineConfigurationSnapshot
 import li.joye.yakuyomi.engine.EngineRuntimeDiagnosticsApi
+import li.joye.yakuyomi.engine.FallbackTranslatorConfig
 import li.joye.yakuyomi.engine.InpainterConfig
 import li.joye.yakuyomi.engine.LlmProviders
 import li.joye.yakuyomi.engine.OcrConfig
@@ -56,6 +57,26 @@ object EngineConfigMapping {
         val temperature = prefs.temperature.get().toDoubleOrNull()
             ?.takeUnless { it.isNaN() }
             ?.coerceIn(0.0, 1.0) ?: 0.3
+        val fallbackConfig = if (prefs.fallbackEnabled.get()) {
+            val fbProviderRaw = prefs.fallbackProvider.get()
+            val fbModelRaw = prefs.fallbackModel.get()
+            if (fbProviderRaw.isNotBlank() || fbModelRaw.isNotBlank()) {
+                val fbPreset = LlmProviders.byId(fbProviderRaw.ifBlank { preset.id })
+                val fbChatUrl = LlmProviders.chatUrlOf(fbPreset, prefs.fallbackApiBase.get())
+                FallbackTranslatorConfig(
+                    provider = fbPreset.id,
+                    model = fbModelRaw.ifBlank { fbPreset.defaultModel },
+                    apiBase = fbChatUrl,
+                    temperature = temperature,
+                    thinking = prefs.thinking.get(),
+                    retryCount = prefs.fallbackRetryCount.get().coerceAtLeast(0),
+                )
+            } else {
+                null
+            }
+        } else {
+            null
+        }
         var translatorCfg = TranslatorConfig(
             provider = preset.id,
             model = prefs.model.get().ifBlank { preset.defaultModel },
@@ -66,6 +87,11 @@ object EngineConfigMapping {
             temperature = temperature,
             // 思考模式（預設關）：欄位形狀 per-provider，由引擎 LlmProviders.requestParams 映射。
             thinking = prefs.thinking.get(),
+            retryCount = prefs.retryCount.get().coerceAtLeast(0),
+            fallback = fallbackConfig,
+            aidokuProtocol = prefs.aidokuProtocol.get(),
+            sendPageImage = prefs.sendPageImage.get(),
+            apiProtocol = prefs.apiProtocol.get().ifBlank { "chat_completions" },
         )
         if (target != TranslationPreferences.TRAD_CHINESE_LANG) {
             translatorCfg = translatorCfg.copy(sampleSource = "", sampleTarget = "")
@@ -171,6 +197,15 @@ object EngineConfigMapping {
         prefs.apiBase.get(),
         prefs.temperature.get(),
         prefs.thinking.get().toString(), // 思考模式（per-provider 參數映射）→ 換了要重建才會套用
+        prefs.aidokuProtocol.get().toString(),
+        prefs.sendPageImage.get().toString(),
+        prefs.apiProtocol.get(),
+        prefs.retryCount.get().toString(),
+        prefs.fallbackEnabled.get().toString(),
+        prefs.fallbackProvider.get(),
+        prefs.fallbackModel.get(),
+        prefs.fallbackApiBase.get(),
+        prefs.fallbackRetryCount.get().toString(),
         prefs.targetLangName.get(), // 也決定要不要清掉引擎內建 few-shot
         prefs.sourceLangName.get(),
         // —— 偵測（DetectorConfig）——

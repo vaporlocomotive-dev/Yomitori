@@ -3,10 +3,12 @@ package eu.kanade.tachiyomi.ui.reader.loader
 import android.app.Application
 import android.net.Uri
 import com.hippo.unifile.UniFile
+import eu.kanade.domain.manga.model.readingMode
 import eu.kanade.tachiyomi.data.database.models.toDomainChapter
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.translation.PageTranslator
+import eu.kanade.tachiyomi.data.translation.ReadingDirectionMapping
 import eu.kanade.tachiyomi.data.translation.TranslationCache
 import eu.kanade.tachiyomi.data.translation.TranslationManager
 import eu.kanade.tachiyomi.data.translation.toGlossaryKey
@@ -15,6 +17,7 @@ import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
+import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.util.storage.findChildFileByUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -42,6 +45,7 @@ internal class DownloadPageLoader(
     private val translationCache: TranslationCache by injectLazy()
     private val translationManager: TranslationManager by injectLazy()
     private val translationPreferences: TranslationPreferences by injectLazy()
+    private val readerPreferences: ReaderPreferences by injectLazy()
     private val pageTranslator by lazy { PageTranslator(context) }
 
     @Volatile
@@ -89,6 +93,10 @@ internal class DownloadPageLoader(
                         } else {
                             translationManager.liveInpaintMethod()
                         },
+                        ReadingDirectionMapping.fromFlags(
+                            manga.readingMode.toInt(),
+                            readerPreferences.defaultReadingMode.get(),
+                        ),
                     )
                     if (outcome.result == PageTranslator.SinglePageResult.TRANSLATED ||
                         outcome.result == PageTranslator.SinglePageResult.PARTIAL ||

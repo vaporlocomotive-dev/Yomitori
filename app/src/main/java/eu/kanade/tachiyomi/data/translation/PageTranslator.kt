@@ -5,7 +5,9 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Rect
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -41,6 +43,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import li.joye.yakuyomi.engine.AidokuReadingDirection
 import li.joye.yakuyomi.engine.CharSegmenter
 import li.joye.yakuyomi.engine.Detector
 import li.joye.yakuyomi.engine.FailureKind
@@ -72,6 +75,7 @@ import tachiyomi.i18n.MR
 import tachiyomi.source.local.io.LocalSourcePath
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
@@ -210,7 +214,7 @@ class PageTranslator(private val context: Context) {
         shouldStop,
         shouldStop,
         nightMaterials,
-        onPageDone,
+        onPageDone = onPageDone,
     )
 
     internal suspend fun translateQueuedChapter(
@@ -229,7 +233,7 @@ class PageTranslator(private val context: Context) {
         shouldStop,
         stopBeforeNextPage,
         nightMaterials,
-        onPageDone,
+        onPageDone = onPageDone,
     )
 
     internal suspend fun translateQueuedChapter(
@@ -240,6 +244,7 @@ class PageTranslator(private val context: Context) {
         shouldStop: () -> Boolean,
         stopBeforeNextPage: () -> Boolean,
         nightMaterials: Boolean = true,
+        readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
         onPageDone: (pageName: String) -> Unit = {},
     ): ChapterTranslationResult {
         val stopped = ChapterTranslationResult(0, stoppedBeforeAllPages = true)
@@ -333,6 +338,7 @@ class PageTranslator(private val context: Context) {
                             keepMaterials,
                             nightOnly,
                             chapterSetup,
+                            readingDirection,
                             shouldStop,
                         )
                         if (attempt.kind == AttemptKind.STOPPED) {
@@ -758,6 +764,7 @@ class PageTranslator(private val context: Context) {
         keepMaterials: Boolean,
         nightOnly: Boolean,
         chapterSetup: TranslationEngineService.ChapterModelSetup? = null,
+        readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
         shouldStop: () -> Boolean,
     ): PageAttempt {
         val name = pageFile.name ?: return PageAttempt(
@@ -898,14 +905,26 @@ class PageTranslator(private val context: Context) {
                 shouldStop,
                 { operation: StoredPageResult -> recyclePageResult(operation.result) },
             ) {
-                engineService.translateStoredPage(
-                    bitmap,
-                    borrowedAnalysis,
-                    previous?.safeContextPayload,
-                    method,
-                    chapterSetup,
-                    key,
-                )
+                if (readingDirection == AidokuReadingDirection.RIGHT_TO_LEFT) {
+                    engineService.translateStoredPage(
+                        bitmap,
+                        borrowedAnalysis,
+                        previous?.safeContextPayload,
+                        method,
+                        chapterSetup,
+                        key,
+                    )
+                } else {
+                    engineService.translateStoredPageWithReadingDirection(
+                        bitmap,
+                        borrowedAnalysis,
+                        previous?.safeContextPayload,
+                        method,
+                        chapterSetup,
+                        key,
+                        readingDirection,
+                    )
+                }
             } ?: return PageAttempt(AttemptKind.STOPPED)
             result = inference.result
             exceptionCode = TranslationFailureCode.STORAGE
@@ -1755,13 +1774,17 @@ class PageTranslator(private val context: Context) {
         key: MangaGlossaryKey?,
         pageFileName: String,
         method: String = translationPreferences.inpaintMethod.get(),
-    ): SinglePageOutcome = TranslationBusy.track { translateSinglePageImpl(chapterDir, key, pageFileName, method) }
+        readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
+    ): SinglePageOutcome = TranslationBusy.track {
+        translateSinglePageImpl(chapterDir, key, pageFileName, method, readingDirection)
+    }
 
     private suspend fun translateSinglePageImpl(
         chapterDir: UniFile,
         key: MangaGlossaryKey?,
         pageFileName: String,
         method: String,
+        readingDirection: AidokuReadingDirection,
     ): SinglePageOutcome {
         // Recheck at the operation boundary: a queued selection may outlive a settings edit.
         // Reject local configuration errors before model resolution, page I/O or inference.
@@ -1791,7 +1814,16 @@ class PageTranslator(private val context: Context) {
                 pages.readerOnly.any { it.name == pageFileName }
             },
         )
-        val attempt = translateStoredPage(chapterDir, key, page, method, true, true, false) { false }
+        val attempt = translateStoredPage(
+            chapterDir,
+            key,
+            page,
+            method,
+            true,
+            true,
+            false,
+            readingDirection = readingDirection,
+        ) { false }
         // Persisted partials already recorded their diagnostic under the page lock. Repeating
         // that write here could replace a newer completion/failure with an old pending message.
         if (attempt.kind != AttemptKind.PARTIAL || !attempt.committed) {
@@ -2464,7 +2496,7 @@ class PageTranslator(private val context: Context) {
             onSetupFailure(TranslationFailureCode.MODEL_UNAVAILABLE)
             return null
         }
-        return Inpainter(model, config)
+        return Inpainter.withoutSiblingMaskNet(model, config)
     }
 
     /**
@@ -3975,7 +4007,13 @@ class PageTranslator(private val context: Context) {
             val regions = regionsFromMaterials(materials)
             val cleaned = inpainter!!.inpaint(original, regions, mask) // 引擎內部 copy 輸入，不會 mutate original/mask
             ownedBitmaps.add(cleaned)
-            val finalPage = Renderer.render(cleaned, regions, renderCfg!!, null) // 引擎內部 copy cleaned
+            val finalPage = Renderer.render(
+                cleaned,
+                regions,
+                renderCfg!!,
+                null,
+                targetLangName = translationPreferences.targetLangName.get(),
+            ) // 引擎內部 copy cleaned
             ownedBitmaps.add(finalPage)
 
             val previousOutput = if (!byteCopy) {
@@ -4077,7 +4115,13 @@ class PageTranslator(private val context: Context) {
                     val regions = progress.toTextRegions()
                     val cleaned = checkNotNull(inpainter).inpaint(original, regions, mask)
                     owned += cleaned
-                    val rendered = Renderer.render(cleaned, regions, checkNotNull(renderConfig), null)
+                    val rendered = Renderer.render(
+                        cleaned,
+                        regions,
+                        checkNotNull(renderConfig),
+                        null,
+                        targetLangName = translationPreferences.targetLangName.get(),
+                    )
                     owned += rendered
                     encodeStoredPage(chapterDir, image, rendered)
                 }
@@ -4189,7 +4233,8 @@ class PageTranslator(private val context: Context) {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (PageSizeCap.check(bounds.outWidth, bounds.outHeight) !is PageSizeCap.Verdict.Ok) return null
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        return applyExifOrientation(bytes, decoded)
     }
 
     private fun readBoundedText(parent: UniFile, file: UniFile, maxBytes: Int, allowDotFile: Boolean = true): String? {
@@ -4831,7 +4876,7 @@ class PageTranslator(private val context: Context) {
             )
             PageSizeCap.Verdict.Unreadable -> PageDecode.Unreadable("Cannot decode original page header")
             PageSizeCap.Verdict.Ok -> BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let {
-                PageDecode.Ok(it, PartialPageStore.sha256(bytes), bytes.size.toLong())
+                PageDecode.Ok(applyExifOrientation(bytes, it), PartialPageStore.sha256(bytes), bytes.size.toLong())
             } ?: PageDecode.Unreadable("Cannot decode original page")
         }
     }
@@ -6062,6 +6107,40 @@ class PageTranslator(private val context: Context) {
             val raw = reason?.trim() ?: return null
             val match = SAFE_HTTP_REASON_REGEX.matchEntire(raw) ?: return null
             return match.groupValues[1].toIntOrNull()?.takeIf { it in 100..599 }
+        }
+
+        internal fun applyExifOrientation(bytes: ByteArray, decoded: Bitmap): Bitmap {
+            val orientation = try {
+                ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            } catch (_: Exception) {
+                return decoded
+            }
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.postScale(-1f, 1f)
+                }
+                else -> return decoded
+            }
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated !== decoded) {
+                rotated.density = decoded.density
+                decoded.recycle()
+            }
+            return rotated
         }
     }
 }

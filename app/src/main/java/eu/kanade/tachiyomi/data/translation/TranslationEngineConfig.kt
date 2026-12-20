@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.data.translation
 import android.content.Context
 import androidx.core.net.toUri
 import com.hippo.unifile.UniFile
+import li.joye.yakuyomi.engine.AidokuResources
 import li.joye.yakuyomi.engine.EngineConfig
 import li.joye.yakuyomi.engine.ModelFileAccess
 import li.joye.yakuyomi.engine.ModelSet
@@ -529,7 +530,9 @@ object TranslationEngineConfig {
             legacyKeywords = arrayOf("aot", "lama"),
         ) ?: return null
         val ngramBin = resolveOptionalNgram(context, saf, ocr)
-        val alphabet = context.assets.open(ALPHABET).bufferedReader().use { it.readLines() }
+        val alphabet = runCatching { AidokuResources.ppocrv6Dictionary }.getOrElse {
+            context.assets.open(ALPHABET).bufferedReader().use { it.readLines() }
+        }
         // 夜讀人物分割（ModelSet.charSegYoloNcnn/charSegCsegNcnn）刻意留 null：翻譯引擎用不到，
         // 不讓每次建引擎都為選配模型付 SAF 複製（BYOM 最多 ~147MB）；夜讀端自己走 resolveCharSegModels。
         return ModelSetBundle(

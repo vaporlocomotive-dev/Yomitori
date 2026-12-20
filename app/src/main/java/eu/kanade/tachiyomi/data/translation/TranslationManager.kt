@@ -7,6 +7,7 @@ import android.os.Process
 import android.os.SystemClock
 import com.hippo.unifile.UniFile
 import eu.kanade.domain.chapter.model.toSChapter
+import eu.kanade.domain.manga.model.readingMode
 import eu.kanade.tachiyomi.crash.TraceLog
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadProvider
@@ -18,6 +19,8 @@ import eu.kanade.tachiyomi.data.nightread.NightStorageService
 import eu.kanade.tachiyomi.data.translation.model.QueuePoolKey
 import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
+import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
+import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.system.powerManager
 import kotlinx.coroutines.CancellationException
@@ -2136,6 +2139,12 @@ class TranslationManager(private val context: Context) {
             return false
         }
         val glossaryKey = entry.manga.toGlossaryKey()
+        val defaultReadingMode = runCatching { Injekt.get<ReaderPreferences>().defaultReadingMode.get() }
+            .getOrDefault(ReadingMode.RIGHT_TO_LEFT.flagValue)
+        val readingDirection = ReadingDirectionMapping.fromFlags(
+            entry.manga.readingMode.toInt(),
+            defaultReadingMode,
+        )
         val dir = chapterDir(entry.manga, entry.chapter) ?: run {
             synchronized(lock) {
                 entry.failureCode = TranslationFailureCode.NOT_DOWNLOADED
@@ -2211,6 +2220,7 @@ class TranslationManager(private val context: Context) {
                 onProgress,
                 shouldStop,
                 stopBeforeNextPage = stopBeforeNextPage,
+                readingDirection = readingDirection,
             ) { name ->
                 _donePageEvents.tryEmit(entry.chapter.id to name) // 每翻好一頁就推給即時翻 loader 即時重畫該頁
             }
@@ -2234,6 +2244,7 @@ class TranslationManager(private val context: Context) {
                     shouldStop,
                     nightMaterials = false,
                     stopBeforeNextPage = stopBeforeNextPage,
+                    readingDirection = readingDirection,
                 )
                 synchronized(lock) {
                     entry.failureCode = result.failureCode

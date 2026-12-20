@@ -3,13 +3,16 @@ package eu.kanade.tachiyomi.ui.reader.loader
 import android.content.Context
 import android.net.Uri
 import com.hippo.unifile.UniFile
+import eu.kanade.domain.manga.model.readingMode
 import eu.kanade.tachiyomi.data.translation.PageProcessingReason
 import eu.kanade.tachiyomi.data.translation.PageTranslator
+import eu.kanade.tachiyomi.data.translation.ReadingDirectionMapping
 import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.data.translation.toGlossaryKey
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
+import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -120,6 +123,7 @@ internal class OnlineTranslatedPageLoader(
     // Failure to create the translation cache must not prevent the HTTP original from loading.
     private val cacheStore by lazy { cache ?: OnlinePageCache(context) }
     private val translationPreferences: TranslationPreferences = Injekt.get()
+    private val readerPreferences: ReaderPreferences by lazy { Injekt.get() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val commands = Channel<Command>(Channel.UNLIMITED)
     private val monitor = Any()
@@ -580,6 +584,10 @@ internal class OnlineTranslatedPageLoader(
                             } else {
                                 translationPreferences.liveInpaintMethod.get()
                             },
+                            ReadingDirectionMapping.fromFlags(
+                                manga.readingMode.toInt(),
+                                readerPreferences.defaultReadingMode.get(),
+                            ),
                         )
                         displayChanged = if (translate == null) {
                             outcome.displayChanged
