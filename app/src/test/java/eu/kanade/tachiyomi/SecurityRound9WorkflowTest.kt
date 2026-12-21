@@ -35,7 +35,7 @@ class SecurityRound9WorkflowTest {
         }
         workflows.isNotEmpty() shouldBe true
         for (workflow in workflows) {
-            val text = workflow.readText()
+            val text = workflow.readText().replace("\r\n", "\n")
             val uses = anyUse.findAll(text).map { it.groupValues[1] }.toList()
             uses.isNotEmpty() shouldBe true
             for (reference in uses) {
@@ -46,7 +46,7 @@ class SecurityRound9WorkflowTest {
 
     @Test
     fun `release workflow scopes write permission and avoids raw ref interpolation in shell`() {
-        val release = File(workflowDir(), "release.yml").readText()
+        val release = File(workflowDir(), "release.yml").readText().replace("\r\n", "\n")
 
         // Top-level permissions stay empty; only the release job gets contents: write.
         release.substringBefore("\njobs:") shouldContain "permissions: {}"
@@ -75,7 +75,7 @@ class SecurityRound9WorkflowTest {
         val targets = listOf(appCi, engineCi).filter { it.isFile }
         targets.isNotEmpty() shouldBe true
         for (workflow in targets) {
-            val text = workflow.readText()
+            val text = workflow.readText().replace("\r\n", "\n")
             text.substringBefore("\njobs:") shouldContain "permissions: {}"
             text shouldContain "permissions:\n      contents: read"
             text shouldContain "persist-credentials: false"

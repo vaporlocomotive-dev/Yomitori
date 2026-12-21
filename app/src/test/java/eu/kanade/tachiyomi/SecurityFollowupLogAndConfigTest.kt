@@ -119,10 +119,18 @@ class SecurityFollowupLogAndConfigTest {
     fun `CI workflow declares least privilege contents read permissions`() {
         val ciFile = findYakuyomiFile(".github/workflows/ci.yml")
         val content = ciFile.readText()
-        val topLevelPermissions = Regex("""(?m)^permissions:\r?\n[ \t]+contents:[ \t]*read\b""")
+        val topLevelRead = Regex("""(?m)^permissions:\r?\n[ \t]+contents:[ \t]*read\b""")
+        val topLevelEmpty = Regex("""(?m)^permissions:[ \t]*\{\}[ \t]*\r?$""")
+        val jobScopedRead = Regex("""(?m)^[ \t]+permissions:\r?\n[ \t]+contents:[ \t]*read\b""")
+        val anyWrite = Regex("""(?m):[ \t]*write\b""")
         assertTrue(
-            topLevelPermissions.containsMatchIn(content),
-            "Expected top-level permissions: contents: read in ${ciFile.path}",
+            topLevelRead.containsMatchIn(content) ||
+                (topLevelEmpty.containsMatchIn(content) && jobScopedRead.containsMatchIn(content)),
+            "Expected top-level permissions: contents: read or permissions: {} with job-scoped contents: read in ${ciFile.path}",
+        )
+        assertFalse(
+            anyWrite.containsMatchIn(content),
+            "Expected no write permissions in ${ciFile.path}",
         )
     }
 
