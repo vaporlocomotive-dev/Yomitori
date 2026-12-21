@@ -63,12 +63,21 @@ class TranslationStore(
         }
         val pendingTranslate = encodeMarks(marks.translate)
         val pendingNight = encodeMarks(marks.night)
+        val pendingBatchTranslate = encodeMarks(marks.batchTranslate)
+        val hasBatch = pendingBatchTranslate.isNotEmpty()
         val stored = preferences.all
-        val unchanged = stored.size == encodedItems.size + 4 &&
+        val expectedSize = encodedItems.size + 4 + if (hasBatch) 1 else 0
+        val batchMatches = if (hasBatch) {
+            stored[KEY_PENDING_BATCH_TRANSLATE] == pendingBatchTranslate
+        } else {
+            KEY_PENDING_BATCH_TRANSLATE !in stored
+        }
+        val unchanged = stored.size == expectedSize &&
             stored[KEY_PAUSED] == paused &&
             stored[KEY_PAUSED_NIGHT] == nightPaused &&
             stored[KEY_PENDING_TRANSLATE] == pendingTranslate &&
             stored[KEY_PENDING_NIGHT] == pendingNight &&
+            batchMatches &&
             encodedItems.withIndex().all { (index, value) -> stored[index.toString()] == value }
         if (unchanged) {
             // Keep the asynchronous disk retry path without changing the memory generation.
@@ -82,6 +91,9 @@ class TranslationStore(
             // Exact snapshot comparison above also detects unknown or stale keys.
             putStringSet(KEY_PENDING_TRANSLATE, pendingTranslate)
             putStringSet(KEY_PENDING_NIGHT, pendingNight)
+            if (hasBatch) {
+                putStringSet(KEY_PENDING_BATCH_TRANSLATE, pendingBatchTranslate)
+            }
             encodedItems.forEachIndexed { index, value -> putString(index.toString(), value) }
         }
     }
@@ -138,12 +150,14 @@ class TranslationStore(
     fun restorePendingMarks(notBefore: Long): PendingMarks = PendingMarks(
         translate = decodeMarks(preferences.getStringSet(KEY_PENDING_TRANSLATE, null), notBefore),
         night = decodeMarks(preferences.getStringSet(KEY_PENDING_NIGHT, null), notBefore),
+        batchTranslate = decodeMarks(preferences.getStringSet(KEY_PENDING_BATCH_TRANSLATE, null), notBefore),
     )
 
-    /** 「下載完要翻」[translate]、「下載完要產生夜讀版」[night] 兩組標記：章 id → 標記時間（epoch ms）。 */
+    /** 「下載完要翻」[translate]、「下載完要產生夜讀版」[night]、批次下載後翻譯 [batchTranslate] 標記：章 id → 時間（epoch ms）。 */
     data class PendingMarks(
         val translate: Map<Long, Long> = emptyMap(),
         val night: Map<Long, Long> = emptyMap(),
+        val batchTranslate: Map<Long, Long> = emptyMap(),
     )
 
     private fun deserialize(string: String): TranslationObject? =
@@ -204,6 +218,7 @@ class TranslationStore(
         private const val KEY_PAUSED_NIGHT = "paused_night"
         private const val KEY_PENDING_TRANSLATE = "pending_translate"
         private const val KEY_PENDING_NIGHT = "pending_night"
+        private const val KEY_PENDING_BATCH_TRANSLATE = "pending_batch_translate"
     }
 }
 

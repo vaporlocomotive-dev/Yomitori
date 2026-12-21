@@ -155,6 +155,37 @@ class TranslationStoreNoopTest {
     }
 
     @Test
+    fun `batch translate marks are omitted when empty and persisted with noop support when present`() {
+        val fixture = Fixture()
+        val marks = TranslationStore.PendingMarks(
+            batchTranslate = linkedMapOf(21L to 1_000L, 22L to 2_000L),
+        )
+        fixture.store.save(emptyList(), paused = false, nightPaused = false, marks = marks)
+        fixture.written["pending_batch_translate"] shouldBe setOf("21:1000", "22:2000")
+        fixture.written.size shouldBe 5
+        fixture.useWrittenSnapshot()
+
+        // Unchanged snapshot with batchTranslate should take the empty apply() fast path.
+        fixture.store.save(
+            emptyList(),
+            paused = false,
+            nightPaused = false,
+            marks = marks.copy(batchTranslate = linkedMapOf(22L to 2_000L, 21L to 1_000L)),
+        )
+        verifySequence {
+            fixture.preferences.all
+            fixture.preferences.edit()
+            fixture.editor.apply()
+        }
+        fixture.written shouldBe emptyMap()
+
+        // Clearing batchTranslate removes the optional key and returns to the 4-key layout.
+        fixture.store.save(emptyList(), paused = false, nightPaused = false, marks = TranslationStore.PendingMarks())
+        fixture.written.size shouldBe 4
+        ("pending_batch_translate" in fixture.written) shouldBe false
+    }
+
+    @Test
     fun `fatal flush preserves a failed commit`() {
         val fixture = Fixture(emptyQueueSnapshot(), commitSucceeds = false)
         fixture.store.save(emptyList(), paused = false, nightPaused = false)

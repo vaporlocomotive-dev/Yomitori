@@ -168,11 +168,11 @@ class EngineConfigMappingTest {
     fun `temperature defaults for NaN and clamps infinities without changing the preference`() {
         val cases = listOf(
             "NaN" to 0.3,
-            "Infinity" to 1.0,
+            "Infinity" to 2.0,
             "-Infinity" to 0.0,
             "invalid" to 0.3,
             "0.7" to 0.7,
-            "3.0" to 1.0,
+            "3.0" to 2.0,
             "-2.0" to 0.0,
         )
         for ((stored, expected) in cases) {
@@ -425,6 +425,14 @@ class EngineConfigMappingTest {
                 provider.set("custom")
                 apiBase.set("http://10.0.0.1:8080/v1")
             },
+            {
+                provider.set("custom")
+                apiBase.set("http://10.0.0.1:8080/v1")
+                fallbackEnabled.set(true)
+                fallbackProvider.set("custom")
+                fallbackModel.set("fb-model")
+                fallbackApiBase.set("http://10.0.0.2:8080/v1")
+            },
         )
         val affecting = mutableSetOf<String>()
         val missing = mutableListOf<String>()
@@ -434,7 +442,8 @@ class EngineConfigMappingTest {
             val baseSig = EngineConfigMapping.signatureFields(base)
             val baseCfg = methods.associateWith { EngineConfigMapping.buildEngineConfig(base, it) }
             for (field in prefFields) {
-                for (value in candidates(prefOf(base, field).defaultValue())) {
+                val pref = prefOf(base, field)
+                for (value in candidates(pref.defaultValue(), pref.get())) {
                     val changed = prefs(baseline).also { prefOf(it, field).set(value) }
                     var configChanged = false
                     for (m in methods) {
@@ -458,12 +467,25 @@ class EngineConfigMappingTest {
         // 防止測試空轉：已知 buildEngineConfig 會讀的 pref 都要真的被改到、被檢查到。
         affecting shouldContainAll listOf(
             "provider", "model", "apiBase", "temperature", "thinking", "targetLangName", "sourceLangName",
+            "aidokuProtocol", "sendPageImage", "apiProtocol", "retryCount",
+            "fallbackEnabled", "fallbackProvider", "fallbackModel", "fallbackApiBase",
+            "fallbackApiProtocol", "fallbackRetryCount",
             "segThreshold", "detectUnsharp", "dbnetSize",
             "minProb", "ignoreSfx", "stripPad", "useBicubic", "ocrUnsharp", "ocrConcurrency",
             "bboxPad", "tileSize", "maskDilate",
             "orientation", "fontBorder", "colorMode", "artStrokeRatio", "fontSizeMax", "fontSizeMin",
             "colTrim", "rowTrim", "fontScale", "tateChuYoko",
         )
+    }
+
+    @Test
+    fun `temperature clamps to Aidoku range 0_0 to 2_0`() {
+        val p = prefs { temperature.set("1.4") }
+        EngineConfigMapping.buildEngineConfig(p, "auto_whole").translator.temperature shouldBe 1.4
+        p.temperature.set("2.5")
+        EngineConfigMapping.buildEngineConfig(p, "auto_whole").translator.temperature shouldBe 2.0
+        p.temperature.set("-0.5")
+        EngineConfigMapping.buildEngineConfig(p, "auto_whole").translator.temperature shouldBe 0.0
     }
 
     private val prefFields: List<Field> = TranslationPreferences::class.java.declaredFields
@@ -473,15 +495,15 @@ class EngineConfigMappingTest {
     @Suppress("UNCHECKED_CAST")
     private fun prefOf(p: TranslationPreferences, field: Field): Preference<Any> = field.get(p) as Preference<Any>
 
-    private fun candidates(default: Any): List<Any> = when (default) {
-        is Boolean -> listOf(!default)
+    private fun candidates(default: Any, current: Any = default): List<Any> = when (default) {
+        is Boolean -> listOf(!default, default)
         is Int -> listOf(default + 1, default - 1, 0, 512, 1024, 4096)
         is Long -> listOf(default + 1)
         is Float -> listOf(default + 1f)
         is String -> STRING_CANDIDATES
         is Set<*> -> listOf(setOf("1"))
         else -> emptyList()
-    }.filter { it != default }
+    }.filter { it != current }
 
     private companion object {
         val NATIVE_DIAGNOSTIC_KEYS = setOf(
@@ -496,7 +518,7 @@ class EngineConfigMappingTest {
         /** 字串 pref 的候選值：數字（含會被夾回的）、各列舉值、供應商 id、網址、亂字串。 */
         val STRING_CANDIDATES = listOf(
             "0", "1", "2", "7", "0.05", "0.7", "vertical", "horizontal", "mono", "bilinear",
-            "openai", "custom", "boxfill", "http://127.0.0.1:8080/v1", "zz-test",
+            "openai", "custom", "boxfill", "responses", "http://127.0.0.1:8080/v1", "zz-test",
         )
     }
 }

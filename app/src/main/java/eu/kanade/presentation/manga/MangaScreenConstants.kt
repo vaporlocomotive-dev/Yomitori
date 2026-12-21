@@ -9,6 +9,16 @@ enum class DownloadAction {
     BOOKMARKED_CHAPTERS,
 }
 
+enum class BatchTranslateAction {
+    NEXT_1_CHAPTER,
+    NEXT_5_CHAPTERS,
+    NEXT_10_CHAPTERS,
+    NEXT_25_CHAPTERS,
+    UNREAD_CHAPTERS,
+    BOOKMARKED_CHAPTERS,
+    ALL_CHAPTERS,
+}
+
 enum class EditCoverAction {
     EDIT,
     DELETE,

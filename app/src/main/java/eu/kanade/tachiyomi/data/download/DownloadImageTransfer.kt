@@ -25,6 +25,31 @@ internal class InvalidDownloadResponse(message: String) : IOException(message)
 internal data class DownloadImageTransfer(val complete: Boolean, val needsFullResponse: Boolean)
 
 internal const val MAX_DOWNLOAD_IMAGE_BYTES = 192L * 1024 * 1024
+internal const val MAX_DOWNLOAD_CHAPTER_BYTES = 2L * 1024 * 1024 * 1024
+
+internal class ChapterDownloadBudget(
+    val maxBytes: Long = MAX_DOWNLOAD_CHAPTER_BYTES,
+) {
+    private val used = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun remaining(): Long = (maxBytes - used.get()).coerceAtLeast(0L)
+
+    fun consume(bytes: Long) {
+        if (bytes <= 0L) return
+        while (true) {
+            val current = used.get()
+            val next = try {
+                Math.addExact(current, bytes)
+            } catch (_: ArithmeticException) {
+                throw InvalidDownloadResponse("Chapter download exceeds maximum allowed size ($maxBytes bytes)")
+            }
+            if (next > maxBytes) {
+                throw InvalidDownloadResponse("Chapter download exceeds maximum allowed size ($maxBytes bytes)")
+            }
+            if (used.compareAndSet(current, next)) return
+        }
+    }
+}
 
 /** The caller retains response ownership. Cancellation also closes it while a body read is blocked. */
 internal suspend fun saveDownloadImageResponse(
@@ -33,6 +58,7 @@ internal suspend fun saveDownloadImageResponse(
     file: UniFile,
     requestedOffset: Long,
     maxImageBytes: Long = MAX_DOWNLOAD_IMAGE_BYTES,
+    chapterBudget: ChapterDownloadBudget? = null,
 ): DownloadImageTransfer = coroutineScope {
     if (requestedOffset < 0) throw InvalidDownloadResponse("Cannot determine downloaded image length")
     require(maxImageBytes > 0L) { "maxImageBytes must be positive" }
@@ -73,6 +99,11 @@ internal suspend fun saveDownloadImageResponse(
     if (expectedBytes != null && expectedBytes > maxResponseBytes) {
         throw InvalidDownloadResponse("Image response exceeds maximum allowed size ($maxImageBytes bytes)")
     }
+    if (expectedBytes != null && chapterBudget != null && expectedBytes > chapterBudget.remaining()) {
+        throw InvalidDownloadResponse(
+            "Chapter download exceeds maximum allowed size (${chapterBudget.maxBytes} bytes)",
+        )
+    }
     val coroutineContext = currentCoroutineContext()
     val closer = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
         try {
@@ -108,6 +139,7 @@ internal suspend fun saveDownloadImageResponse(
                     if (remainingExpected != null && count > remainingExpected) {
                         throw InvalidDownloadResponse("Image response exceeded its declared body length")
                     }
+                    chapterBudget?.consume(count)
                     received = Math.addExact(received, count)
                 }
                 return count

@@ -34,6 +34,7 @@ import okio.Sink
 import okio.blackholeSink
 import okio.buffer
 import okio.sink
+import okio.source
 import tachiyomi.core.common.storage.sha256
 import tachiyomi.decoder.Format
 import tachiyomi.decoder.ImageDecoder
@@ -305,8 +306,12 @@ object ImageUtil {
         filenamePrefix: String,
         receipt: TallImageSplit.Receipt?,
     ): Boolean {
-        val imageSource = imageFile.openInputStream().use { Buffer().readFrom(it) }
-        val options = if (isAnimatedAndSupported(imageSource)) null else extractImageOptions(imageSource)
+        val animated = imageFile.openInputStream().source().buffer().use { isAnimatedAndSupported(it) }
+        val options = if (animated) {
+            null
+        } else {
+            imageFile.openInputStream().source().buffer().use { extractImageOptions(it) }
+        }
         if (options == null || options.outWidth <= 0 || options.outHeight <= 0) {
             if (receipt != null) throw IOException("The tall image no longer matches its split plan")
             return true
@@ -319,7 +324,7 @@ object ImageUtil {
         )
         if (receipt == null && partCount == 1) return true
 
-        val sourceHash = imageSource.sha256()
+        val sourceHash = imageFile.sha256()
         val sourceHashHex = sourceHash.hex()
         if (partCount !in 2..options.outHeight || (receipt != null && receipt.sourceSha256 != sourceHashHex)) {
             throw IOException("The tall image no longer matches its split plan")
@@ -350,7 +355,7 @@ object ImageUtil {
         }
 
         val bitmapRegionDecoder = try {
-            getBitmapRegionDecoder(imageSource.peek().inputStream())
+            imageFile.openInputStream().use { getBitmapRegionDecoder(it) }
         } catch (error: IOException) {
             logcat(LogPriority.ERROR, error)
             null

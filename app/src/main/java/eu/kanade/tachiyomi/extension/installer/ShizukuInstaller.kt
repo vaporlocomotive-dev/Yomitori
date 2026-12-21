@@ -40,7 +40,7 @@ class ShizukuInstaller(private val service: Service) : Installer(service) {
             .processNameSuffix("shizuku_service")
             .debuggable(BuildConfig.DEBUG)
             .daemon(false)
-            .version(2)
+            .version(3)
     }
 
     private val connection = object : ServiceConnection {
@@ -119,7 +119,7 @@ class ShizukuInstaller(private val service: Service) : Installer(service) {
         super.processEntry(entry)
         try {
             service.contentResolver.openAssetFileDescriptor(entry.uri, "r").use {
-                shellInterface?.install(it, statusIntent.intentSender)
+                shellInterface?.installPackage(it, statusIntent.intentSender, entry.expectedPkgName)
             }
             service.contentResolver.delete(entry.uri, null, null)
         } catch (e: Exception) {

@@ -21,7 +21,11 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
+import java.nio.file.LinkOption
+import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
@@ -116,8 +120,7 @@ class AixSourceManager internal constructor(
     internal fun getSource(sourceId: Long): AidokuHttpSource? = synchronized(lock) { sourcesById[sourceId] }
 
     fun inspectFromUri(uri: Uri): AixImportPreview {
-        val stream = context.contentResolver.openInputStream(uri)
-            ?: throw IOException("Unable to open .aix stream: $uri")
+        val stream = openAixInputStream(uri)
         return stream.use(::inspectFromStream)
     }
 
@@ -148,9 +151,21 @@ class AixSourceManager internal constructor(
         clearExistingPreferences: Boolean = false,
         expectedSha256: String? = null,
     ): AixInstalledPackage {
-        val stream = context.contentResolver.openInputStream(uri)
-            ?: throw IOException("Unable to open .aix stream: $uri")
+        val stream = openAixInputStream(uri)
         return stream.use { importFromStream(it, clearExistingPreferences, expectedSha256) }
+    }
+
+    private fun openAixInputStream(uri: Uri): InputStream {
+        if (!AixUriPolicy.isAllowedAixSourceUri(context, uri)) {
+            throw IOException("Refusing unsafe .aix URI")
+        }
+        val scheme = runCatching { uri.scheme }.getOrNull()
+        return if (scheme.equals("file", ignoreCase = true)) {
+            openFileInputStreamNoFollow(uri.path)
+        } else {
+            context.contentResolver.openInputStream(uri)
+                ?: throw IOException("Unable to open .aix stream")
+        }
     }
 
     fun importFromStream(
@@ -317,12 +332,8 @@ class AixSourceManager internal constructor(
             records.removeAll { it.sourceId == sourceId }
             writeRegistryAtomic(records, registry.seededBundled)
 
-            val pkgDir = if (entry != null) {
-                File(rootDir, entry.dirName)
-            } else {
-                File(rootDir, "pkg_$sourceId")
-            }
-            if (pkgDir.exists()) {
+            val pkgDir = resolveSafePackageDir(entry?.dirName ?: "pkg_$sourceId")
+            if (pkgDir != null && pkgDir.exists()) {
                 pkgDir.deleteRecursively()
             }
 
@@ -362,9 +373,9 @@ class AixSourceManager internal constructor(
             cleanupStrayStagingDirs()
             val records = readRegistryFile().entries
             for (entry in records) {
-                val pkgDir = File(rootDir, entry.dirName)
-                if (!pkgDir.isDirectory) {
-                    logcat(LogPriority.WARN) { "Missing persisted .aix directory: ${pkgDir.absolutePath}" }
+                val pkgDir = resolveSafePackageDir(entry.dirName)
+                if (pkgDir == null || !pkgDir.isDirectory) {
+                    logcat(LogPriority.WARN) { "Rejected or missing persisted .aix directory: ${entry.dirName}" }
                     continue
                 }
                 runCatching {
@@ -573,8 +584,38 @@ class AixSourceManager internal constructor(
         val installedAt: Long,
     )
 
+    private fun resolveSafePackageDir(dirName: String): File? {
+        if (!SAFE_PKG_DIR_REGEX.matches(dirName)) return null
+        val canonicalRoot = rootDir.canonicalFile
+        val candidate = File(canonicalRoot, dirName).canonicalFile
+        val prefix = canonicalRoot.path.trimEnd(File.separatorChar) + File.separatorChar
+        return candidate.takeIf { it.path.startsWith(prefix) }
+    }
+
     companion object {
         private const val REGISTRY_FILE = "registry.json"
+        private val SAFE_PKG_DIR_REGEX = Regex("^pkg_-?[0-9]+$")
+
+        internal fun openFileInputStreamNoFollow(rawPath: String?): InputStream {
+            val pathStr = rawPath?.takeIf { it.isNotBlank() && '\u0000' !in it }
+                ?: throw IOException("Invalid .aix file path")
+            return try {
+                val path = Paths.get(pathStr)
+                if (Files.isSymbolicLink(path)) {
+                    throw IOException("Refusing symlink .aix file")
+                }
+                Files.newInputStream(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+            } catch (e: IOException) {
+                throw e
+            } catch (e: SecurityException) {
+                throw IOException("Unable to open .aix file", e)
+            } catch (e: InvalidPathException) {
+                throw IOException("Invalid .aix file path", e)
+            } catch (e: UnsupportedOperationException) {
+                throw IOException("Unable to open .aix file safely", e)
+            }
+        }
+
         internal const val BUNDLED_ASSETS_DIR = "bundled_aix"
 
         internal fun listBundledAssets(context: Context): List<BundledAixAsset> {

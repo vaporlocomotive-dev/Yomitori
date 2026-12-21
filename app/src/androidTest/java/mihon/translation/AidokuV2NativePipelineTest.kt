@@ -128,11 +128,25 @@ class AidokuV2NativePipelineTest {
                         // 2. Single logical text-only HTTP request invariant.
                         assertEquals("Expected exactly 1 logical LLM request", 1, server.receipts.get())
                         assertEquals(1, server.requests.size)
-                        val payloadJson = JSONArray(server.requests.single())
-                        assertTrue("Expected >= 2 grouped dialogue blocks, got $payloadJson", payloadJson.length() >= 2)
-                        val joinedOcr = buildString {
-                            for (i in 0 until payloadJson.length()) {
-                                append(payloadJson.getJSONObject(i).getString("text")).append(' ')
+                        val rawReq = server.requests.single()
+                        val joinedOcr = if (cfg.translator.aidokuProtocol) {
+                            val segments = org.json.JSONObject(rawReq).getJSONArray("segments")
+                            assertTrue("Expected >= 2 grouped dialogue blocks, got $segments", segments.length() >= 2)
+                            buildString {
+                                for (i in 0 until segments.length()) {
+                                    append(segments.getJSONObject(i).getString("source")).append(' ')
+                                }
+                            }
+                        } else {
+                            val payloadJson = JSONArray(rawReq)
+                            assertTrue(
+                                "Expected >= 2 grouped dialogue blocks, got $payloadJson",
+                                payloadJson.length() >= 2,
+                            )
+                            buildString {
+                                for (i in 0 until payloadJson.length()) {
+                                    append(payloadJson.getJSONObject(i).getString("text")).append(' ')
+                                }
                             }
                         }
                         assertTrue(

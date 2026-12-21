@@ -27,6 +27,7 @@ import eu.kanade.domain.track.interactor.RefreshTracks
 import eu.kanade.domain.track.interactor.TrackChapter
 import eu.kanade.domain.track.model.AutoTrackState
 import eu.kanade.domain.track.service.TrackPreferences
+import eu.kanade.presentation.manga.BatchTranslateAction
 import eu.kanade.presentation.manga.DownloadAction
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
 import eu.kanade.presentation.manga.components.ChapterNightStatus
@@ -46,11 +47,14 @@ import eu.kanade.tachiyomi.data.translation.TranslationCache
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.data.translation.TranslationManager
+import eu.kanade.tachiyomi.data.translation.isLocalEpubChapter
 import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
+import eu.kanade.tachiyomi.data.translation.planBatchChapterTranslation
 import eu.kanade.tachiyomi.data.translation.toGlossaryKey
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.source.Source
+import eu.kanade.tachiyomi.source.isLocalOrStub
 import eu.kanade.tachiyomi.ui.capture.readMangaMeta
 import eu.kanade.tachiyomi.ui.capture.withCaptureBookLock
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
@@ -952,54 +956,174 @@ class MangaViewModel(
         }
     }
 
-    fun runChapterTranslateAction(items: List<ChapterList.Item>) {
+    fun runBatchTranslateAction(action: BatchTranslateAction) {
         val manga = successState?.manga ?: return
-        // 只翻已下載的章（翻譯對象是下載好的頁圖；未下載的略過，與單列指示器一致）
-        var downloaded = items.filter { it.isDownloaded }
-        if (downloaded.isEmpty()) return
+        val chapterItems = if (skipFiltered) filteredChapters.orEmpty() else allChapters.orEmpty()
+        val chapterSort = getChapterSort(manga)
+        val sorted = chapterItems.sortedWith { (chapter1), (chapter2) ->
+            chapterSort.invoke(chapter1, chapter2)
+        }.let { list ->
+            if (manga.sortDescending()) list.reversed() else list
+        }
+        val isLocal = manga.isLocal()
+        val candidates = when (action) {
+            BatchTranslateAction.NEXT_1_CHAPTER -> sorted.unreadEligibleForBatch(isLocal).take(1)
+            BatchTranslateAction.NEXT_5_CHAPTERS -> sorted.unreadEligibleForBatch(isLocal).take(5)
+            BatchTranslateAction.NEXT_10_CHAPTERS -> sorted.unreadEligibleForBatch(isLocal).take(10)
+            BatchTranslateAction.NEXT_25_CHAPTERS -> sorted.unreadEligibleForBatch(isLocal).take(25)
+            BatchTranslateAction.UNREAD_CHAPTERS -> sorted.filter { !it.chapter.read }
+            BatchTranslateAction.BOOKMARKED_CHAPTERS -> sorted.filter { it.chapter.bookmark }
+            BatchTranslateAction.ALL_CHAPTERS -> sorted
+        }
+        enqueueBatchTranslation(candidates, skipAlreadyTranslated = true)
+    }
+
+    private fun List<ChapterList.Item>.unreadEligibleForBatch(isLocal: Boolean): List<ChapterList.Item> =
+        filter { item ->
+            !item.chapter.read &&
+                !isLocalEpubChapter(isLocal, item.chapter.url) &&
+                !(item.isTranslated && item.translationFailureKind == null) &&
+                item.translationStatus != TranslationItem.Status.QUEUE &&
+                item.translationStatus != TranslationItem.Status.TRANSLATING
+        }
+
+    fun runChapterTranslateAction(items: List<ChapterList.Item>) {
+        if (items.isEmpty()) return
+        toggleAllSelection(false)
+        enqueueBatchTranslation(items, skipAlreadyTranslated = false)
+    }
+
+    private fun enqueueBatchTranslation(
+        items: List<ChapterList.Item>,
+        skipAlreadyTranslated: Boolean,
+    ) {
+        val state = successState ?: return
+        val manga = state.manga
+        if (items.isEmpty()) {
+            viewModelScope.launch {
+                snackbarHostState.showSnackbar(context.stringResource(MR.strings.batch_translate_none_eligible))
+            }
+            return
+        }
         if (!translationPreferences.translationMasterEnabled.get()) {
             viewModelScope.launch {
                 snackbarHostState.showSnackbar(context.stringResource(MR.strings.translation_master_disabled_hint))
             }
             return
         }
-        // local EPUB：結構化（OPF/xhtml），重壓會破壞 → v1 不支援；過濾並提示，避免排入後翻失敗變紅。
-        // （local 資料夾 / cbz / cbr / 7z 皆可就地翻，唯 epub 例外。）
-        if (manga.isLocal()) {
-            val (epub, rest) = downloaded.partition { it.chapter.url.substringAfterLast('.', "").equals("epub", true) }
-            if (epub.isNotEmpty()) {
-                viewModelScope.launch {
-                    snackbarHostState.showSnackbar(context.stringResource(MR.strings.translation_epub_unsupported))
-                }
+        val canDownload = !state.source.isLocalOrStub()
+        val plan = planBatchChapterTranslation(
+            items = items,
+            isLocal = manga.isLocal(),
+            canDownload = canDownload,
+            skipAlreadyTranslated = skipAlreadyTranslated,
+        )
+        if (plan.totalQueuedCount == 0) {
+            val msg = when {
+                plan.skippedEpubCount > 0 && plan.skippedAlreadyTranslatedCount == 0 && plan.skippedInQueueCount == 0 ->
+                    MR.strings.translation_epub_unsupported
+                plan.skippedAlreadyTranslatedCount > 0 && plan.skippedInQueueCount == 0 ->
+                    MR.strings.batch_translate_all_already_translated
+                else -> MR.strings.batch_translate_none_eligible
             }
-            downloaded = rest
-        }
-        if (downloaded.isEmpty()) return
-        val (reRenders, translations) = downloaded.partition {
-            it.translationFailureKind == TranslationItem.Kind.RERENDER
+            viewModelScope.launch {
+                snackbarHostState.showSnackbar(context.stringResource(msg))
+            }
+            return
         }
         viewModelScope.launchIO {
-            translationManager.retry(reRenders.map { it.id }, TranslationItem.Kind.RERENDER)
-            if (translations.isEmpty()) return@launchIO
-            // 模型不可用（缺 / 舊版 v1，見 TranslationEngineConfig.modelsResolvable）→ 明確引導去設定更新，
-            // 別靜默排入後整章變紅（修 0.16.0「舊模型 → 按翻譯沒反應」）。單獨查模型、不看翻譯開關（手動翻常關著它）。
-            if (!Injekt.get<TranslationEngineService>().ensureModelsResolvable(context)) {
-                snackbarHostState.showSnackbar(
-                    message = context.stringResource(
-                        if (TranslationEngineConfig.modelsOutdated(context)) {
-                            MR.strings.translation_models_outdated_action
-                        } else {
-                            MR.strings.translation_models_missing_action
-                        },
-                    ),
+            if (plan.retryReRenderIds.isNotEmpty()) {
+                translationManager.retry(plan.retryReRenderIds, TranslationItem.Kind.RERENDER)
+            }
+            var actuallyDownloading = 0
+            var reconciledTranslated = 0
+            if (plan.requiresTranslationEngine) {
+                if (TranslationEngineConfig.isProviderBaseMissing(translationPreferences)) {
+                    snackbarHostState.showSnackbar(
+                        context.stringResource(MR.strings.translation_failure_provider_configuration),
+                    )
+                    return@launchIO
+                }
+                if (!Injekt.get<TranslationEngineService>().ensureModelsResolvable(context)) {
+                    snackbarHostState.showSnackbar(
+                        message = context.stringResource(
+                            if (TranslationEngineConfig.modelsOutdated(context)) {
+                                MR.strings.translation_models_outdated_action
+                            } else {
+                                MR.strings.translation_models_missing_action
+                            },
+                        ),
+                    )
+                    return@launchIO
+                }
+                if (plan.retryTranslateIds.isNotEmpty()) {
+                    translationManager.retry(plan.retryTranslateIds, TranslationItem.Kind.TRANSLATE)
+                }
+                if (plan.immediateTranslateChapters.isNotEmpty()) {
+                    translationManager.translate(manga, plan.immediateTranslateChapters)
+                }
+                val toDownload = plan.downloadAndTranslateChapters
+                if (toDownload.isNotEmpty()) {
+                    translationManager.markForBatchTranslate(toDownload.map { it.id })
+                    if (plan.newDownloadChapters.isNotEmpty()) {
+                        downloadChapters(plan.newDownloadChapters)
+                    }
+                    if (plan.retryDownloadChapters.isNotEmpty()) {
+                        downloadManager.retryFailedChapters(plan.retryDownloadChapters.map { it.id })
+                    }
+                    // Reconcile against actual downloader state so an in-flight download that completed
+                    // before markForBatchTranslate() does not leave an orphan mark or silently skip.
+                    for (chapter in toDownload) {
+                        val queued = downloadManager.getQueuedDownloadOrNull(chapter.id)
+                        val published = queued?.status == Download.State.DOWNLOADED ||
+                            (
+                                queued == null &&
+                                    downloadManager.isChapterDownloaded(
+                                        chapter.name,
+                                        chapter.scanlator,
+                                        chapter.url,
+                                        manga.title,
+                                        manga.source,
+                                        skipCache = true,
+                                    )
+                                )
+                        when {
+                            published -> {
+                                if (translationManager.isPendingBatchTranslate(chapter.id)) {
+                                    translationManager.onDownloadedForTranslationOutcome(manga, chapter)
+                                }
+                                reconciledTranslated++
+                            }
+                            queued != null && translationManager.isPendingBatchTranslate(chapter.id) -> {
+                                actuallyDownloading++
+                            }
+                            else -> {
+                                translationManager.cancelPendingBatch(chapter.id)
+                            }
+                        }
+                    }
+                }
+            }
+            val queued = plan.retryReRenderIds.size +
+                plan.retryTranslateIds.size +
+                plan.immediateTranslateChapters.size +
+                actuallyDownloading +
+                reconciledTranslated
+            val message = when {
+                queued == 0 -> context.stringResource(MR.strings.batch_translate_none_eligible)
+                actuallyDownloading > 0 -> context.pluralStringResource(
+                    MR.plurals.batch_translate_queued_with_download,
+                    queued,
+                    queued,
+                    actuallyDownloading,
                 )
-                return@launchIO
+                else -> context.pluralStringResource(
+                    MR.plurals.batch_translate_queued,
+                    queued,
+                    queued,
+                )
             }
-            val (retries, newTranslations) = translations.partition {
-                it.translationFailureKind == TranslationItem.Kind.TRANSLATE
-            }
-            translationManager.retry(retries.map { it.id }, TranslationItem.Kind.TRANSLATE)
-            if (newTranslations.isNotEmpty()) translationManager.translate(manga, newTranslations.map { it.chapter })
+            snackbarHostState.showSnackbar(message)
         }
     }
 
@@ -1131,6 +1255,7 @@ class MangaViewModel(
     }
 
     private fun cancelDownload(chapterId: Long) {
+        translationManager.cancelPendingBatch(chapterId)
         val activeDownload = downloadManager.getQueuedDownloadOrNull(chapterId) ?: return
         downloadManager.cancelQueuedDownloads(listOf(activeDownload))
         updateDownloadState(

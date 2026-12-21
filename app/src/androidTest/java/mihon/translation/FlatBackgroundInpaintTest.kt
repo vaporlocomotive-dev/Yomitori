@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Process
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -730,6 +731,9 @@ class FlatBackgroundInpaintTest {
             paint.color = Color.BLACK
         }
         paint.textSize = 60f
+        // Match printed manga stroke weight (as in AidokuV2NativePipelineTest) so thin OEM system
+        // CJK fonts do not drop baseline strokes outside S6 segmentation.
+        paint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         bubble(70f, 120f, 1130f, 650f)
         canvas.drawText("こんにちは。", 200f, 340f, paint)
         canvas.drawText("今日もよろしくお願いします。", 150f, 470f, paint)

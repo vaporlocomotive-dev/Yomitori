@@ -103,31 +103,31 @@ class SecurityNetworkAndUpdaterTest {
             {
               "tag_name": "v1.5.0",
               "body": "Release notes",
-              "html_url": "https://github.com/hvboq/Yomitori/releases/tag/v1.5.0",
+              "html_url": "https://github.com/vaporlocomotive-dev/Yomitori/releases/tag/v1.5.0",
               "assets": [
                 {
                   "name": "yomitori-arm64-v8a.apk.sha256",
-                  "browser_download_url": "https://github.com/hvboq/Yomitori/releases/download/v1.5.0/yomitori-arm64-v8a.apk.sha256"
+                  "browser_download_url": "https://github.com/vaporlocomotive-dev/Yomitori/releases/download/v1.5.0/yomitori-arm64-v8a.apk.sha256"
                 },
                 {
                   "name": "yomitori-arm64-v8a.apk",
-                  "browser_download_url": "https://github.com/hvboq/Yomitori/releases/download/v1.5.0/yomitori-arm64-v8a.apk"
+                  "browser_download_url": "https://github.com/vaporlocomotive-dev/Yomitori/releases/download/v1.5.0/yomitori-arm64-v8a.apk"
                 },
                 {
                   "name": "yomitori.apk.asc",
-                  "browser_download_url": "https://github.com/hvboq/Yomitori/releases/download/v1.5.0/yomitori.apk.asc"
+                  "browser_download_url": "https://github.com/vaporlocomotive-dev/Yomitori/releases/download/v1.5.0/yomitori.apk.asc"
                 },
                 {
                   "name": "yomitori-universal.APK",
-                  "browser_download_url": "https://github.com/hvboq/Yomitori/releases/download/v1.5.0/yomitori-universal.APK"
+                  "browser_download_url": "https://github.com/vaporlocomotive-dev/Yomitori/releases/download/v1.5.0/yomitori-universal.APK"
                 },
                 {
                   "name": "yomitori-foss.apk.sha256",
-                  "browser_download_url": "https://github.com/hvboq/Yomitori/releases/download/v1.5.0/yomitori-foss.apk.sha256"
+                  "browser_download_url": "https://github.com/vaporlocomotive-dev/Yomitori/releases/download/v1.5.0/yomitori-foss.apk.sha256"
                 },
                 {
                   "name": "yomitori-foss.apk",
-                  "browser_download_url": "https://github.com/hvboq/Yomitori/releases/download/v1.5.0/yomitori-foss.apk"
+                  "browser_download_url": "https://github.com/vaporlocomotive-dev/Yomitori/releases/download/v1.5.0/yomitori-foss.apk"
                 }
               ]
             }
@@ -156,11 +156,11 @@ class SecurityNetworkAndUpdaterTest {
                 isPreview = false,
                 commitCount = 0,
                 versionName = "v1.0.0",
-                repository = "hvboq/Yomitori",
+                repository = "vaporlocomotive-dev/Yomitori",
             ),
         )
         arm64Release?.downloadLink shouldBe
-            "https://github.com/hvboq/Yomitori/releases/download/v1.5.0/yomitori-arm64-v8a.apk"
+            "https://github.com/vaporlocomotive-dev/Yomitori/releases/download/v1.5.0/yomitori-arm64-v8a.apk"
 
         val fallbackService = ReleaseServiceImpl(networkHelper, json) { arrayOf("riscv64") }
         val universalRelease = fallbackService.latest(
@@ -169,11 +169,11 @@ class SecurityNetworkAndUpdaterTest {
                 isPreview = false,
                 commitCount = 0,
                 versionName = "v1.0.0",
-                repository = "hvboq/Yomitori",
+                repository = "vaporlocomotive-dev/Yomitori",
             ),
         )
         universalRelease?.downloadLink shouldBe
-            "https://github.com/hvboq/Yomitori/releases/download/v1.5.0/yomitori-universal.APK"
+            "https://github.com/vaporlocomotive-dev/Yomitori/releases/download/v1.5.0/yomitori-universal.APK"
 
         val fossRelease = arm64Service.latest(
             GetApplicationRelease.Arguments(
@@ -181,11 +181,11 @@ class SecurityNetworkAndUpdaterTest {
                 isPreview = false,
                 commitCount = 0,
                 versionName = "v1.0.0",
-                repository = "hvboq/Yomitori",
+                repository = "vaporlocomotive-dev/Yomitori",
             ),
         )
         fossRelease?.downloadLink shouldBe
-            "https://github.com/hvboq/Yomitori/releases/download/v1.5.0/yomitori-foss.apk"
+            "https://github.com/vaporlocomotive-dev/Yomitori/releases/download/v1.5.0/yomitori-foss.apk"
     }
 
     @Test
@@ -201,19 +201,19 @@ class SecurityNetworkAndUpdaterTest {
             apkPath.absolutePath.startsWith(tempDir.absolutePath) shouldBe true
 
             AppUpdateDownloadJob.validateUpdateUrl(
-                "https://github.com/hvboq/Yomitori/releases/download/v1.0.0/app.apk",
+                "https://github.com/vaporlocomotive-dev/Yomitori/releases/download/v1.0.0/app.apk",
             ).shouldNotBeNull()
             AppUpdateDownloadJob.validateUpdateUrl(
                 "https://release-assets.githubusercontent.com/asset/app.apk",
             ).shouldNotBeNull()
             AppUpdateDownloadJob.validateUpdateUrl(
-                "http://github.com/hvboq/Yomitori/releases/download/v1.0.0/app.apk",
+                "http://github.com/vaporlocomotive-dev/Yomitori/releases/download/v1.0.0/app.apk",
             ).shouldBeNull()
             AppUpdateDownloadJob.validateUpdateUrl(
                 "https://evil.example.com/app.apk",
             ).shouldBeNull()
             AppUpdateDownloadJob.validateUpdateUrl(
-                "https://user:pass@github.com/hvboq/Yomitori/app.apk",
+                "https://user:pass@github.com/vaporlocomotive-dev/Yomitori/app.apk",
             ).shouldBeNull()
 
             val archivePkg = mockk<PackageInfo>(relaxed = true).apply { packageName = "eu.kanade.tachiyomi" }
@@ -286,6 +286,15 @@ class SecurityNetworkAndUpdaterTest {
             reqFeatures = emptyArray()
         }
         val expectedHash = "a1".repeat(32)
+
+        ExtensionLoader.validateExtensionArchiveInfo(
+            pkgInfo = validPkg,
+            currentExtension = null,
+            expectedPkgName = "eu.kanade.tachiyomi.extension.en.sample",
+            expectedVersionCode = 13L,
+            signaturesProvider = { listOf(expectedHash) },
+            versionCodeProvider = { 12L },
+        ) shouldBe false
 
         ExtensionLoader.validateExtensionArchiveInfo(
             pkgInfo = validPkg,

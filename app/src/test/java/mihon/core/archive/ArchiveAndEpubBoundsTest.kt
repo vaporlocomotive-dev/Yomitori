@@ -20,6 +20,71 @@ import java.util.zip.ZipOutputStream
 class ArchiveAndEpubBoundsTest {
 
     @Test
+    fun `archive entry names are limited by utf8 bytes and aggregate budget`() {
+        val oversized = listOf(ArchiveEntry("한".repeat(1366), true)).iterator()
+        shouldThrow<IOException> {
+            ArchiveReader.boundedEntriesSequence({ if (oversized.hasNext()) oversized.next() else null }).toList()
+        }
+        val longName = "a".repeat(4096)
+        var left = 2049
+        shouldThrow<IOException> {
+            ArchiveReader.boundedEntriesSequence({ if (left-- > 0) ArchiveEntry(longName, true) else null }).toList()
+        }
+        val valid = listOf(ArchiveEntry("한글.png", true)).iterator()
+        ArchiveReader.boundedEntriesSequence({ if (valid.hasNext()) valid.next() else null }).single().name shouldBe
+            "한글.png"
+        val nulName = listOf(ArchiveEntry("bad\u0000.png", true)).iterator()
+        shouldThrow<IOException> {
+            ArchiveReader.boundedEntriesSequence({ if (nulName.hasNext()) nulName.next() else null }).toList()
+        }
+    }
+
+    @Test
+    fun `epub reader rejects xml entity declarations and nul paths while allowing benign doctype`() {
+        val xxeContainer = """
+            <?xml version="1.0"?>
+            <!DOCTYPE container [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+            <container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>
+        """.trimIndent()
+        shouldThrow<IOException> {
+            fakeEpubReader(mapOf("META-INF/container.xml" to xxeContainer)).getPackageHref()
+        }
+
+        val xxeOpf = """
+            <!DOCTYPE package [ <!ENTITY xxe SYSTEM "http://127.0.0.1/leak"> ]>
+            <package><manifest/><spine/></package>
+        """.trimIndent()
+        shouldThrow<IOException> {
+            fakeEpubReader(mapOf("OEBPS/content.opf" to xxeOpf)).getImagesFromPages()
+        }
+
+        val xxeSvg = """
+            <!DOCTYPE svg [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+            <svg xmlns="http://www.w3.org/2000/svg"><image href="p1.png"/></svg>
+        """.trimIndent()
+        val svgOpf = """
+            <package><manifest><item id="p" href="p.svg" media-type="image/svg+xml"/></manifest>
+            <spine><itemref idref="p"/></spine></package>
+        """.trimIndent()
+        shouldThrow<IOException> {
+            fakeEpubReader(mapOf("OEBPS/content.opf" to svgOpf, "OEBPS/p.svg" to xxeSvg)).getImagesFromPages()
+        }
+
+        // Benign standard DOCTYPE without <!ENTITY continues to work
+        val standardXhtml = """
+            <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
+            <html xmlns="http://www.w3.org/1999/xhtml"><body><img src="ok.png"/></body></html>
+        """.trimIndent()
+        singlePageEpub(standardXhtml).getImagesFromPages() shouldBe listOf("OEBPS/ok.png")
+
+        // NUL byte in href is rejected
+        val nulHrefPage = """<html><body><img src="img%00evil.png"/></body></html>"""
+        shouldThrow<IOException> {
+            singlePageEpub(nulHrefPage).getImagesFromPages()
+        }
+    }
+
+    @Test
     fun `normal epub preserves declared cover body images and percent-encoded hrefs within bounds`() {
         val packageDir = "Book %20"
         val packagePath = "$packageDir/volume 1.opf"

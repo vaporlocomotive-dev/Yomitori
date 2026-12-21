@@ -50,17 +50,19 @@ class ImageSaver(
     }
 
     private fun saveToCache(image: Image, input: InputStream, filename: String): Uri {
+        val safeName = requireSafeFilename(filename)
         val directory = context.cacheImageDir
         val previous = directory.listFiles().orEmpty().filter {
-            image is Image.Page || it.name == filename || File(it, filename).isFile
+            image is Image.Page || it.name == safeName || File(it, safeName).isFile
         }
         val staged = Files.createTempDirectory(context.cacheDir.toPath(), "share-").toFile()
         try {
-            input.use { source -> File(staged, filename).outputStream().use { source.copyTo(it) } }
+            val stagedFile = resolveContainedChild(staged, safeName)
+            input.use { source -> stagedFile.outputStream().use { source.copyTo(it) } }
             directory.mkdirs()
             // Keep the display name, but never give an earlier recipient a URI to a later image.
             val published = File(directory, staged.name)
-            val uri = File(published, filename).getUriCompat(context)
+            val uri = resolveContainedChild(published, safeName).getUriCompat(context)
             Files.move(staged.toPath(), published.toPath(), ATOMIC_MOVE)
             previous.forEach { it.deleteRecursively() }
             return uri
@@ -146,7 +148,10 @@ class ImageSaver(
         private val LEGACY_SAVE_LOCK = Any()
 
         internal fun buildImageFilename(name: String, extension: String): String {
-            val cleanExtension = extension.trim().trimStart('.')
+            val cleanExtension = extension.trim().trimStart('.').filter {
+                it in 'A'..'Z' || it in 'a'..'z' ||
+                    it in '0'..'9'
+            }
             val suffix = if (cleanExtension.isEmpty()) "" else ".$cleanExtension"
             val suffixBytes = suffix.toByteArray(Charsets.UTF_8).size
             val maxStemBytes = (DiskUtil.MAX_FILE_NAME_BYTES - suffixBytes).coerceAtLeast(1)
@@ -155,7 +160,31 @@ class ImageSaver(
             return "$safeStem$suffix"
         }
 
+        internal fun requireSafeFilename(filename: String): String {
+            require(
+                filename.isNotEmpty() &&
+                    filename != "." &&
+                    filename != ".." &&
+                    '/' !in filename &&
+                    '\\' !in filename &&
+                    filename.none { it.code < 0x20 || it.code == 0x7F },
+            ) {
+                "Unsafe image filename"
+            }
+            return filename
+        }
+
+        internal fun resolveContainedChild(directory: File, filename: String): File {
+            val safeName = requireSafeFilename(filename)
+            val canonicalDir = directory.canonicalFile
+            val candidate = File(canonicalDir, safeName).canonicalFile
+            val prefix = canonicalDir.path.trimEnd(File.separatorChar) + File.separatorChar
+            require(candidate.path.startsWith(prefix)) { "Image filename escapes target directory" }
+            return candidate
+        }
+
         internal fun saveStagedToDirectory(inputStream: InputStream, directory: File, filename: String): File {
+            val safeName = requireSafeFilename(filename)
             var staged: File? = null
             try {
                 val tempFile = inputStream.use { input ->
@@ -169,7 +198,7 @@ class ImageSaver(
                         }
                     }
                 }
-                return moveToUniqueDestination(tempFile, directory, filename)
+                return moveToUniqueDestination(tempFile, directory, safeName)
             } finally {
                 staged?.let { file ->
                     if (file.exists()) {
@@ -180,16 +209,17 @@ class ImageSaver(
         }
 
         private fun moveToUniqueDestination(staged: File, directory: File, filename: String): File {
-            val dotIndex = filename.lastIndexOf('.')
-            val hasExtension = dotIndex > 0 && dotIndex < filename.lastIndex
-            val stem = if (hasExtension) filename.substring(0, dotIndex) else filename
-            val suffix = if (hasExtension) filename.substring(dotIndex) else ""
+            val safeFilename = requireSafeFilename(filename)
+            val dotIndex = safeFilename.lastIndexOf('.')
+            val hasExtension = dotIndex > 0 && dotIndex < safeFilename.lastIndex
+            val stem = if (hasExtension) safeFilename.substring(0, dotIndex) else safeFilename
+            val suffix = if (hasExtension) safeFilename.substring(dotIndex) else ""
             val suffixBytes = suffix.toByteArray(Charsets.UTF_8).size
             synchronized(LEGACY_SAVE_LOCK) {
                 var counter = 0
                 while (true) {
                     val candidateName = if (counter == 0) {
-                        filename
+                        safeFilename
                     } else {
                         val disambiguator = " ($counter)"
                         val reserved = suffixBytes + disambiguator.toByteArray(Charsets.UTF_8).size
@@ -199,7 +229,7 @@ class ImageSaver(
                             .ifEmpty { "(invalid)" }
                         "$truncatedStem$disambiguator$suffix"
                     }
-                    val candidate = File(directory, candidateName)
+                    val candidate = resolveContainedChild(directory, candidateName)
                     if (!candidate.exists()) {
                         try {
                             try {
@@ -287,6 +317,20 @@ sealed interface Location {
     data class Pictures private constructor(val relativePath: String) : Location {
         companion object {
             fun create(relativePath: String = ""): Pictures {
+                if (relativePath.isEmpty()) return Pictures("")
+                require(
+                    !relativePath.startsWith('/') &&
+                        !relativePath.startsWith('\\') &&
+                        '\\' !in relativePath &&
+                        ':' !in relativePath &&
+                        relativePath.none { it.code < 0x20 || it.code == 0x7F },
+                ) {
+                    "Unsafe relative picture path"
+                }
+                val segments = relativePath.split('/')
+                require(segments.all { it.isNotEmpty() && it != "." && it != ".." }) {
+                    "Unsafe relative picture path"
+                }
                 return Pictures(relativePath)
             }
         }

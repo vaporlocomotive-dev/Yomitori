@@ -83,6 +83,7 @@ class TranslationPreferences(
 
     /** 每個 provider 一格的金鑰快取（§2.1：切換 provider 保留各家 key）。 */
     private val apiKeyCache = HashMap<String, EncryptedStringPreference>()
+    private val fallbackApiKeyCache = HashMap<String, EncryptedStringPreference>()
 
     /**
      * 取某 provider 的金鑰偏好（每家一格，加密落地）。
@@ -109,6 +110,27 @@ class TranslationPreferences(
      * Returns false without modifying existing ciphertext or legacy plaintext when encryption fails.
      */
     fun setApiKey(providerId: String, value: String): Boolean = encryptedApiKeyFor(providerId).trySet(value)
+
+    /** Dedicated encrypted API key slot per fallback provider (never shares the primary slot). */
+    @Synchronized
+    fun fallbackApiKeyFor(providerId: String): Preference<String> = encryptedFallbackApiKeyFor(providerId)
+
+    @Synchronized
+    private fun encryptedFallbackApiKeyFor(providerId: String): EncryptedStringPreference =
+        fallbackApiKeyCache.getOrPut(providerId) {
+            EncryptedStringPreference(
+                backing = preferenceStore.getString("translation_fallback_api_key_enc__$providerId", ""),
+                crypto = cipher,
+                defaultValue = "",
+            )
+        }
+
+    /**
+     * Attempts to encrypt and save the fallback API key for [providerId].
+     * Returns false without modifying existing ciphertext when encryption fails.
+     */
+    fun setFallbackApiKey(providerId: String, value: String): Boolean =
+        encryptedFallbackApiKeyFor(providerId).trySet(value)
 
     /** 目前 provider 的金鑰（明文；引擎建構用）。 */
     fun activeApiKey(): String = apiKeyFor(provider.get()).get()
@@ -303,9 +325,9 @@ class TranslationPreferences(
      */
     val thinking = preferenceStore.getBoolean("translation_thinking", false)
 
-    // —— Aidoku V2 翻譯協定 / 重試 / 備援模型（預設維持舊行為，不影響既有測試契約）——
+    // —— Aidoku V2 翻譯協定 / 重試 / 備援模型（預設啟用 Aidoku V2 結構化協定；頁面圖片上傳維持預設關閉）——
 
-    val aidokuProtocol = preferenceStore.getBoolean("translation_aidoku_protocol", false)
+    val aidokuProtocol = preferenceStore.getBoolean("translation_aidoku_protocol", true)
 
     val sendPageImage = preferenceStore.getBoolean("translation_send_page_image", false)
 
@@ -320,6 +342,8 @@ class TranslationPreferences(
     val fallbackModel = preferenceStore.getString("translation_fallback_model", "")
 
     val fallbackApiBase = preferenceStore.getString("translation_fallback_api_base", "")
+
+    val fallbackApiProtocol = preferenceStore.getString("translation_fallback_api_protocol", "chat_completions")
 
     val fallbackRetryCount = preferenceStore.getInt("translation_fallback_retry_count", 0)
 

@@ -56,6 +56,88 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class TranslationStorageAndErrorSafetyTest {
+    @Test
+    fun `page diagnostics preserve oversized files and skip identical rewrites`(
+        @TempDir tempDir: Path,
+    ) = runBlocking<Unit> {
+        val chapterDir = File(tempDir.toFile(), "bounded-errors").apply { mkdirs() }
+        val chapterUni = fileUniFile(chapterDir)
+        val translator = PageTranslator(mockk(relaxed = true))
+        val errors = File(chapterDir, ".yakuyomi_errors.txt")
+        translator.recordSinglePageErrorForTest(chapterUni, "001.png", "failed")
+        check(errors.setLastModified(1_000_000L))
+        translator.recordSinglePageErrorForTest(chapterUni, "001.png", "failed")
+        errors.lastModified() shouldBe 1_000_000L
+        val oversized = "x".repeat(PageTranslator.MAX_PAGE_DIAGNOSTIC_BYTES + 1)
+        errors.writeText(oversized)
+        translator.recordSinglePageErrorForTest(chapterUni, "001.png", "new error")
+        errors.readText() shouldBe oversized
+    }
+
+    @Test
+    fun `chapter error batch writes once within bound and preserves concurrent single-page resolution`(
+        @TempDir tempDir: Path,
+    ) = runBlocking<Unit> {
+        val chapterDir = File(tempDir.toFile(), "batched-errors").apply { mkdirs() }
+        val chapterUni = fileUniFile(chapterDir)
+        val translator = PageTranslator(mockk(relaxed = true))
+        val manyErrors = (1..5_000).map { idx -> "%05d.png".format(idx) to "decode failed ($idx) " + "e".repeat(80) }
+        translator.flushChapterErrorsForTest(chapterUni, manyErrors)
+        val errors = File(chapterDir, ".yakuyomi_errors.txt")
+        errors.exists() shouldBe true
+        errors.length().toInt() shouldBeLessThanOrEqual PageTranslator.MAX_PAGE_DIAGNOSTIC_BYTES
+
+        val interleavedDir = File(tempDir.toFile(), "interleaved-errors").apply { mkdirs() }
+        val interleavedUni = fileUniFile(interleavedDir)
+        translator.flushChapterErrorsWithClearInterleavingForTest(
+            interleavedUni,
+            listOf("001.png" to "stale failure", "002.png" to "still failed"),
+            resolvedPage = "001.png",
+        )
+        val interleavedText = File(interleavedDir, ".yakuyomi_errors.txt").readText()
+        interleavedText shouldNotContain "001.png\t"
+        interleavedText shouldBe "002.png\tstill failed"
+    }
+
+    @Test
+    fun `translation memory budget serializes oversized pages without deadlocking and releases cancelled waiters`() =
+        runBlocking<Unit> {
+            val budget = PageTranslator.Companion.TranslationMemoryBudget(maxBytes = 100L)
+            val first = budget.acquire(60L)
+            val second = budget.acquire(40L)
+            budget.inUseBytesForTest() shouldBe 100L
+
+            val thirdStarted = CompletableDeferred<Unit>()
+            val thirdAcquired = CompletableDeferred<PageTranslator.Companion.TranslationMemoryBudget.Lease>()
+            val thirdJob = launch(Dispatchers.Default) {
+                thirdStarted.complete(Unit)
+                thirdAcquired.complete(budget.acquire(50L))
+            }
+            thirdStarted.await()
+            val cancelledWaiter = launch(Dispatchers.Default) {
+                budget.acquire(50L)
+            }
+            cancelledWaiter.cancel()
+            cancelledWaiter.join()
+            thirdAcquired.isCompleted shouldBe false
+
+            first.close()
+            val thirdLease = thirdAcquired.await()
+            thirdJob.join()
+            budget.inUseBytesForTest() shouldBe 90L
+            second.close()
+            thirdLease.close()
+            budget.inUseBytesForTest() shouldBe 0L
+
+            // Single page larger than budget is admitted when idle so valid 40MP pages never deadlock.
+            val large = budget.acquire(320L)
+            budget.inUseBytesForTest() shouldBe 320L
+            large.close()
+            budget.inUseBytesForTest() shouldBe 0L
+
+            PageTranslator.estimatePageTranslationBytes(5_000, 8_000, 10_000_000L) shouldBe
+                5_000L * 8_000L * 8L + 20_000_000L
+        }
 
     @Test
     fun `SafeArchiveRewrite commit propagates OOM and CancellationException without wrapping in IOException`(

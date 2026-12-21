@@ -128,6 +128,13 @@ class AidokuV2RealMangaLiveAuditTest {
             "Model $model not found at server; error=${LlmModels.lastError}"
         }
 
+        val aidokuProtocolArg = args.getString("aidokuProtocol")?.lowercase(Locale.ROOT)?.let {
+            when (it) {
+                "true" -> true
+                "false" -> false
+                else -> error("Invalid aidokuProtocol arg: $it")
+            }
+        }
         val prefs = TranslationPreferences(InMemoryPreferenceStore()).apply {
             provider.set("custom")
             apiBase.set(base)
@@ -137,6 +144,7 @@ class AidokuV2RealMangaLiveAuditTest {
             orientation.set("auto")
             temperature.set("0.0")
             thinking.set(false)
+            if (aidokuProtocolArg != null) aidokuProtocol.set(aidokuProtocolArg)
         }
         val cfg = EngineConfigMapping.buildEngineConfig(prefs, "auto_whole")
 
@@ -176,6 +184,9 @@ class AidokuV2RealMangaLiveAuditTest {
             .put("model", model)
             .put("device", "${Build.MANUFACTURER} ${Build.MODEL}")
             .put("sdk", Build.VERSION.SDK_INT)
+            .put("aidokuProtocol", cfg.translator.aidokuProtocol)
+            .put("apiProtocol", cfg.translator.apiProtocol)
+            .put("sendPageImage", cfg.translator.sendPageImage)
             .put("tileSize", cfg.inpainter.tileSize)
             .put("maskDilate", cfg.inpainter.maskDilate.toDouble())
             .put("bboxPad", cfg.inpainter.bboxPad)
@@ -211,11 +222,40 @@ class AidokuV2RealMangaLiveAuditTest {
                     check(request.method == "POST" && request.header("Authorization") == null)
                     val bytes = body.translationBytesForObservation()
                     val payload = JSONObject(String(bytes, Charsets.UTF_8))
-                    val messages = payload.getJSONArray("messages")
-                    val user = messages.getJSONObject(messages.length() - 1)
-                    val regionsArray = JSONArray(user.getString("content"))
-                    val noImage = (0 until messages.length()).all { idx ->
-                        messages.getJSONObject(idx).opt("content") is String
+                    val suppliedCount: Int
+                    val noImage: Boolean
+                    if (payload.has("input")) {
+                        val inputArr = payload.getJSONArray("input")
+                        val user = inputArr.getJSONObject(inputArr.length() - 1)
+                        val content = user.get("content")
+                        val userText = when (content) {
+                            is String -> content
+                            is JSONArray -> content.getJSONObject(0).getString("text")
+                            else -> error("Unexpected responses content type: ${content?.javaClass}")
+                        }
+                        suppliedCount = JSONObject(userText).getJSONArray("segments").length()
+                        noImage = (0 until inputArr.length()).all { idx ->
+                            val itemContent = inputArr.getJSONObject(idx).opt("content")
+                            when (itemContent) {
+                                is String -> true
+                                is JSONArray -> (0 until itemContent.length()).all { pIdx ->
+                                    itemContent.getJSONObject(pIdx).optString("type") != "input_image"
+                                }
+                                else -> true
+                            }
+                        }
+                    } else {
+                        val messages = payload.getJSONArray("messages")
+                        val user = messages.getJSONObject(messages.length() - 1)
+                        val userContent = user.getString("content")
+                        suppliedCount = if (payload.has("response_format")) {
+                            JSONObject(userContent).getJSONArray("segments").length()
+                        } else {
+                            JSONArray(userContent).length()
+                        }
+                        noImage = (0 until messages.length()).all { idx ->
+                            messages.getJSONObject(idx).opt("content") is String
+                        }
                     }
                     val tReq0 = SystemClock.elapsedRealtimeNanos()
                     val response = chain.proceed(request)
@@ -224,7 +264,7 @@ class AidokuV2RealMangaLiveAuditTest {
                         httpStatus = response.code,
                         wallMs = (SystemClock.elapsedRealtimeNanos() - tReq0) / 1_000_000.0,
                         requestBytes = bytes.size,
-                        suppliedRegionCount = regionsArray.length(),
+                        suppliedRegionCount = suppliedCount,
                         noImageContent = noImage,
                         modelMatches = payload.optString("model") == model,
                     )

@@ -18,6 +18,9 @@ class TranslationCredentialBackupPolicyTest {
         "translation_api_key_enc__custom",
         "translation_api_key_enc__sakura",
         "translation_api_key_enc__openai",
+        "translation_fallback_api_key_enc__custom",
+        "translation_fallback_api_key_enc__sakura",
+        "translation_fallback_api_key_enc__openai",
     )
 
     @Test
@@ -92,17 +95,120 @@ class TranslationCredentialBackupPolicyTest {
         store.getString("translation_api_base").set("https://trusted.example/v1")
         store.getString("translation_api_key_enc__custom").set("current")
         store.getBoolean("translation_privacy_ack").set(true)
+        store.getBoolean("translation_enabled").set(true)
+        store.getBoolean("translation_live").set(true)
 
         val backup = listOf(
             BackupPreference("translation_api_base", StringPreferenceValue("https://other.example/v1")),
             BackupPreference("translation_privacy_ack", BooleanPreferenceValue(true)),
+            BackupPreference("translation_enabled", BooleanPreferenceValue(true)),
+            BackupPreference("translation_live", BooleanPreferenceValue(true)),
             BackupPreference("translation_model", StringPreferenceValue("restored-model")),
         )
 
         val restored = TranslationCredentialBackupPolicy.prepareRestore(backup, store)
         restored.map { it.key } shouldBe listOf("translation_api_base", "translation_model")
         store.getBoolean("translation_privacy_ack").isSet() shouldBe false
+        store.getBoolean("translation_enabled").isSet() shouldBe false
+        store.getBoolean("translation_live").isSet() shouldBe false
         store.getString("translation_api_key_enc__custom").isSet() shouldBe false
+        store.getString("translation_fallback_api_key_enc__custom").isSet() shouldBe false
+    }
+
+    @Test
+    fun `changing fallback endpoint deletes only fallback custom keys and preserves primary keys`() {
+        val store = MutableStringPreferenceStore()
+        store.getString("translation_api_base").set("https://primary.example/v1")
+        store.getString("translation_fallback_api_base").set("https://fallback-a.example/v1")
+        store.getString("translation_api_key_enc__custom").set("primary-custom")
+        store.getString("translation_api_key_enc__sakura").set("primary-sakura")
+        store.getString("translation_fallback_api_key_enc__custom").set("fallback-custom")
+        store.getString("translation_fallback_api_key_enc__sakura").set("fallback-sakura")
+        store.getBoolean("translation_privacy_ack").set(true)
+        store.getBoolean("translation_enabled").set(true)
+        store.getBoolean("translation_live").set(true)
+
+        val backup = listOf(
+            BackupPreference("translation_fallback_api_base", StringPreferenceValue("https://fallback-b.example/v1")),
+            BackupPreference("translation_privacy_ack", BooleanPreferenceValue(true)),
+        )
+        val restored = TranslationCredentialBackupPolicy.prepareRestore(backup, store)
+        restored.map { it.key } shouldBe listOf("translation_fallback_api_base")
+        store.getString("translation_api_key_enc__custom").get() shouldBe "primary-custom"
+        store.getString("translation_api_key_enc__sakura").get() shouldBe "primary-sakura"
+        store.getString("translation_fallback_api_key_enc__custom").isSet() shouldBe false
+        store.getString("translation_fallback_api_key_enc__sakura").isSet() shouldBe false
+        store.getBoolean("translation_privacy_ack").isSet() shouldBe false
+        store.getBoolean("translation_enabled").isSet() shouldBe false
+        store.getBoolean("translation_live").isSet() shouldBe false
+    }
+
+    @Test
+    fun `changing primary endpoint with explicit fallback endpoint preserves fallback keys`() {
+        val store = MutableStringPreferenceStore()
+        store.getString("translation_api_base").set("https://primary-a.example/v1")
+        store.getString("translation_fallback_api_base").set("https://fallback.example/v1")
+        store.getString("translation_api_key_enc__custom").set("primary-custom")
+        store.getString("translation_fallback_api_key_enc__custom").set("fallback-custom")
+
+        val backup = listOf(
+            BackupPreference("translation_api_base", StringPreferenceValue("https://primary-b.example/v1")),
+        )
+        TranslationCredentialBackupPolicy.prepareRestore(backup, store)
+        store.getString("translation_api_key_enc__custom").isSet() shouldBe false
+        store.getString("translation_fallback_api_key_enc__custom").get() shouldBe "fallback-custom"
+    }
+
+    @Test
+    fun `changing provider disables automatic OCR translation and clears privacy ack`() {
+        val store = MutableStringPreferenceStore()
+        store.getString("translation_provider", "custom").set("deepseek")
+        store.getBoolean("translation_privacy_ack").set(true)
+        store.getBoolean("translation_enabled").set(true)
+        store.getBoolean("translation_live").set(true)
+
+        val backup = listOf(
+            BackupPreference("translation_provider", StringPreferenceValue("custom")),
+            BackupPreference("translation_privacy_ack", BooleanPreferenceValue(true)),
+            BackupPreference("translation_enabled", BooleanPreferenceValue(true)),
+            BackupPreference("translation_live", BooleanPreferenceValue(true)),
+        )
+
+        val restored = TranslationCredentialBackupPolicy.prepareRestore(backup, store)
+        restored.map { it.key } shouldBe listOf("translation_provider")
+        store.getBoolean("translation_privacy_ack").isSet() shouldBe false
+        store.getBoolean("translation_enabled").isSet() shouldBe false
+        store.getBoolean("translation_live").isSet() shouldBe false
+    }
+
+    @Test
+    fun `provider-only change with blank fallback endpoint isolates privacy flags without deleting fallback keys`() {
+        val store = MutableStringPreferenceStore()
+        store.getString("translation_provider", "custom").set("deepseek")
+        store.getString("translation_api_base").set("https://primary.example/v1")
+        store.getBoolean("translation_fallback_enabled").set(true)
+        store.getString("translation_fallback_provider").set("")
+        store.getString("translation_fallback_api_base").set("")
+        store.getString("translation_api_key_enc__deepseek").set("primary-ds")
+        store.getString("translation_fallback_api_key_enc__custom").set("fallback-custom")
+        store.getBoolean("translation_privacy_ack").set(true)
+        store.getBoolean("translation_enabled").set(true)
+        store.getBoolean("translation_live").set(true)
+
+        val backup = listOf(
+            BackupPreference("translation_provider", StringPreferenceValue("custom")),
+            BackupPreference("translation_privacy_ack", BooleanPreferenceValue(true)),
+            BackupPreference("translation_enabled", BooleanPreferenceValue(true)),
+            BackupPreference("translation_live", BooleanPreferenceValue(true)),
+        )
+
+        val restored = TranslationCredentialBackupPolicy.prepareRestore(backup, store)
+        restored.map { it.key } shouldBe listOf("translation_provider")
+        store.getBoolean("translation_privacy_ack").isSet() shouldBe false
+        store.getBoolean("translation_enabled").isSet() shouldBe false
+        store.getBoolean("translation_live").isSet() shouldBe false
+        store.getString("translation_api_key_enc__deepseek").get() shouldBe "primary-ds"
+        store.getString("translation_fallback_api_key_enc__custom").get() shouldBe "fallback-custom"
     }
 }
 

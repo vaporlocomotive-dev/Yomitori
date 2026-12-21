@@ -5,17 +5,27 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.media.ExifInterface
 import android.os.Process
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import eu.kanade.tachiyomi.data.translation.AidokuSeriesGlossaryStore
 import eu.kanade.tachiyomi.data.translation.EngineConfigMapping
+import eu.kanade.tachiyomi.data.translation.MangaGlossaryKey
 import eu.kanade.tachiyomi.data.translation.PageTranslator
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
+import eu.kanade.tachiyomi.data.translation.glossaryOwner
 import kotlinx.coroutines.runBlocking
+import li.joye.yakuyomi.engine.AidokuGlossary
+import li.joye.yakuyomi.engine.AidokuReadingDirection
+import li.joye.yakuyomi.engine.AidokuRenderer
 import li.joye.yakuyomi.engine.PageResult
+import li.joye.yakuyomi.engine.Pipeline
+import li.joye.yakuyomi.engine.RenderConfig
+import li.joye.yakuyomi.engine.TextOrientation
 import li.joye.yakuyomi.engine.Yakuyomi
 import org.json.JSONArray
 import org.json.JSONObject
@@ -186,13 +196,214 @@ class AidokuFullPipelineParityTest {
         }
     }
 
-    private class AidokuSchemaMockServer(private val model: String) : AutoCloseable {
+    @Test(timeout = 240_000)
+    fun verticalOrientationResponsesProtocolGlossaryAndAidokuRendererWorkOnArm64(): Unit = runBlocking {
+        val context = requireIsolatedArm64Context()
+        val bundle = checkNotNull(TranslationEngineConfig.resolveModelSet(context))
+        val tmpRoot = File(context.cacheDir, "aidoku-glossary-parity-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            AidokuSchemaMockServer(
+                model = "aidoku-responses-parity",
+                apiProtocol = "responses",
+                termsToEmit = listOf("約束" to "약속"),
+            ).use { server ->
+                val prefs = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                    provider.set("custom")
+                    apiBase.set(server.base)
+                    model.set("aidoku-responses-parity")
+                    aidokuProtocol.set(true)
+                    sendPageImage.set(false)
+                    apiProtocol.set("responses")
+                    orientation.set("vertical")
+                }
+                val cfg = EngineConfigMapping.buildEngineConfig(prefs, "auto_whole")
+                assertEquals("responses", cfg.translator.apiProtocol)
+                assertEquals(TextOrientation.VERTICAL, cfg.render.orientation)
+                assertTrue(cfg.translator.apiBase.endsWith("/v1/responses"))
+
+                val glossaryStore = AidokuSeriesGlossaryStore(tmpRoot)
+                val seriesKey = MangaGlossaryKey(1L, glossaryOwner(999L, "/parity-series"))
+                val glossary = glossaryStore.get(seriesKey)
+
+                val page = buildMangaPageWithAlphaCorner(density = 240)
+                try {
+                    Yakuyomi.create(bundle.models, bundle.alphabet, apiKey = "", config = cfg).use { engine ->
+                        val pipeline = engine as Pipeline
+                        val res = pipeline.translatePageWithReadingDirection(
+                            page = page,
+                            readingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
+                            glossary = glossary,
+                        )
+                        check(res is PageResult.Translated) { "Expected Translated (responses+vertical), got $res" }
+                        try {
+                            assertEquals(1, server.receipts.get())
+                            assertTrue("Expected /v1/responses wire path", server.sawResponsesPath)
+                            assertTrue("Expected strict json_schema format", server.sawJsonSchema)
+                            assertEquals(240, res.page.density)
+                            assertEquals(Color.argb(128, 12, 34, 56), res.page.getPixel(8, 8))
+                            assertTrue(
+                                "Expected visible translated pixels under VERTICAL",
+                                countChangedPixels(page, res.page) > 100,
+                            )
+
+                            // Persist recorded terms and verify fresh store reload.
+                            assertTrue(glossary.entries.isNotEmpty())
+                            glossaryStore.save(seriesKey, glossary)
+                            val reloaded = AidokuSeriesGlossaryStore(tmpRoot).get(seriesKey)
+                            assertTrue(reloaded.entries.containsKey("約束"))
+
+                            // Verify AidokuRenderer S8-S10 re-render path without touching inputs.
+                            val analysis = checkNotNull(res.analysis)
+                            val cleaned = page.copy(Bitmap.Config.ARGB_8888, true).apply {
+                                eraseColor(Color.WHITE)
+                                density = 320
+                            }
+                            try {
+                                val reRendered = AidokuRenderer.renderFromRegions(
+                                    cleaned = cleaned,
+                                    original = page,
+                                    regions = analysis.regions,
+                                    renderConfig = RenderConfig(orientation = TextOrientation.VERTICAL),
+                                    typeface = null,
+                                    readingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
+                                )
+                                try {
+                                    assertEquals(320, reRendered.density)
+                                    assertEquals(page.width, reRendered.width)
+                                    assertEquals(page.height, reRendered.height)
+                                    assertTrue(countChangedPixels(cleaned, reRendered) > 100)
+                                } finally {
+                                    reRendered.recycle()
+                                }
+                            } finally {
+                                cleaned.recycle()
+                            }
+                        } finally {
+                            res.page.recycle()
+                            res.analysis?.mask?.recycle()
+                        }
+                    }
+                } finally {
+                    page.recycle()
+                }
+                server.failure?.let { throw it }
+            }
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test(timeout = 240_000)
+    fun failedPageDoesNotMutateGlossaryAndBandedS6S7PreservesCallerBitmaps(): Unit = runBlocking {
+        val context = requireIsolatedArm64Context()
+        val bundle = checkNotNull(TranslationEngineConfig.resolveModelSet(context))
+
+        // 1) A page that fails validation (blank translated text) must not record glossary terms.
+        AidokuSchemaMockServer(
+            model = "aidoku-glossary-fail",
+            apiProtocol = "chat_completions",
+            termsToEmit = listOf("禁句" to "금구"),
+            overrideTranslationText = "   ",
+        ).use { server ->
+            val prefs = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                provider.set("custom")
+                apiBase.set(server.base)
+                model.set("aidoku-glossary-fail")
+                aidokuProtocol.set(true)
+                sendPageImage.set(false)
+                apiProtocol.set("chat_completions")
+            }
+            val cfg = EngineConfigMapping.buildEngineConfig(prefs, "auto_whole")
+            val glossary = AidokuGlossary()
+            val page = buildMangaPageWithAlphaCorner(density = 240)
+            try {
+                Yakuyomi.create(bundle.models, bundle.alphabet, apiKey = "", config = cfg).use { engine ->
+                    val pipeline = engine as Pipeline
+                    val res = pipeline.translatePageWithReadingDirection(
+                        page = page,
+                        readingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
+                        glossary = glossary,
+                    )
+                    assertTrue("Expected Failed for blank translation, got $res", res is PageResult.Failed)
+                    assertTrue("Failed page must not mutate glossary entries", glossary.isEmpty())
+                    assertEquals("Failed page must not increment glossary pages", 0, glossary.currentPages())
+                }
+            } finally {
+                page.recycle()
+            }
+        }
+
+        // 2) Tall page (aspect 2.90 > 2.5) exercises AidokuTallPage.bands + runAidokuS6S7Banded end-to-end.
+        val half = buildMangaPageWithAlphaCorner(density = 320)
+        val gutter = 100
+        val tallPage = Bitmap.createBitmap(half.width, half.height * 2 + gutter, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.WHITE)
+            val c = Canvas(this).apply { density = Bitmap.DENSITY_NONE }
+            val srcRect = Rect(0, 0, half.width, half.height)
+            c.drawBitmap(half, srcRect, Rect(0, 0, half.width, half.height), null)
+            c.drawBitmap(half, srcRect, Rect(0, half.height + gutter, half.width, half.height * 2 + gutter), null)
+            density = 320
+            // Stamp the non-opaque corner directly so SRC_OVER above does not flatten alpha=128 over white.
+            val semi = Color.argb(128, 12, 34, 56)
+            for (y in 4 until 24) {
+                for (x in 4 until 24) {
+                    setPixel(x, y, semi)
+                }
+            }
+        }
+        half.recycle()
+        try {
+            AidokuSchemaMockServer(model = "aidoku-tall-band", apiProtocol = "chat_completions").use { server ->
+                val prefs = TranslationPreferences(InMemoryPreferenceStore()).apply {
+                    provider.set("custom")
+                    apiBase.set(server.base)
+                    model.set("aidoku-tall-band")
+                    aidokuProtocol.set(true)
+                    sendPageImage.set(false)
+                    apiProtocol.set("chat_completions")
+                }
+                val cfg = EngineConfigMapping.buildEngineConfig(prefs, "auto_whole")
+                Yakuyomi.create(bundle.models, bundle.alphabet, apiKey = "", config = cfg).use { engine ->
+                    val res = engine.translatePage(tallPage)
+                    check(res is PageResult.Translated) { "Expected Translated (tall 2-band), got $res" }
+                    try {
+                        assertFalse("Caller tallPage must not be recycled", tallPage.isRecycled)
+                        assertEquals(320, tallPage.density)
+                        assertEquals(tallPage.width, res.page.width)
+                        assertEquals(tallPage.height, res.page.height)
+                        assertEquals(320, res.page.density)
+                        assertEquals(Color.argb(128, 12, 34, 56), res.page.getPixel(8, 8))
+                        assertTrue(
+                            "Expected visible translated pixels on tall page",
+                            countChangedPixels(tallPage, res.page) > 200,
+                        )
+                    } finally {
+                        res.page.recycle()
+                        res.analysis?.mask?.recycle()
+                    }
+                }
+                server.failure?.let { throw it }
+            }
+        } finally {
+            tallPage.recycle()
+        }
+    }
+
+    private class AidokuSchemaMockServer(
+        private val model: String,
+        private val apiProtocol: String = "chat_completions",
+        private val termsToEmit: List<Pair<String, String>> = emptyList(),
+        private val overrideTranslationText: String? = null,
+    ) : AutoCloseable {
         private val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         val receipts = AtomicInteger()
         val seenSegments = CopyOnWriteArrayList<String>()
 
         @Volatile
         var sawJsonSchema = false
+
+        @Volatile
+        var sawResponsesPath = false
 
         @Volatile
         var failure: Throwable? = null
@@ -215,7 +426,13 @@ class AidokuFullPipelineParityTest {
                             }
                         }
                         val reqLine = readLine()
-                        check(reqLine == "POST /v1/chat/completions HTTP/1.1") { "Unexpected request line: $reqLine" }
+                        val expectedPath = if (apiProtocol == "responses") {
+                            "POST /v1/responses HTTP/1.1"
+                        } else {
+                            "POST /v1/chat/completions HTTP/1.1"
+                        }
+                        check(reqLine == expectedPath) { "Unexpected request line: $reqLine (expected $expectedPath)" }
+                        if (apiProtocol == "responses") sawResponsesPath = true
                         val headers = buildMap {
                             while (true) {
                                 val line = readLine()
@@ -228,9 +445,15 @@ class AidokuFullPipelineParityTest {
                         DataInputStream(input).readFully(bodyBytes)
                         val body = JSONObject(bodyBytes.toString(Charsets.UTF_8))
                         check(body.getString("model") == model)
-                        val responseFormat = body.getJSONObject("response_format")
-                        check(responseFormat.getString("type") == "json_schema")
-                        val schema = responseFormat.getJSONObject("json_schema").getJSONObject("schema")
+                        val schema = if (apiProtocol == "responses") {
+                            val textFmt = body.getJSONObject("text").getJSONObject("format")
+                            check(textFmt.getString("type") == "json_schema")
+                            textFmt.getJSONObject("schema")
+                        } else {
+                            val responseFormat = body.getJSONObject("response_format")
+                            check(responseFormat.getString("type") == "json_schema")
+                            responseFormat.getJSONObject("json_schema").getJSONObject("schema")
+                        }
                         val requiredRoot = schema.getJSONArray("required")
                         val requiredKeys = (0 until requiredRoot.length()).map { requiredRoot.getString(it) }.toSet()
                         val itemProps = schema.getJSONObject("properties")
@@ -241,8 +464,22 @@ class AidokuFullPipelineParityTest {
                         val expectsTerms = "terms" in requiredKeys
                         sawJsonSchema = true
 
-                        val messages = body.getJSONArray("messages")
-                        val userContent = messages.getJSONObject(messages.length() - 1).getString("content")
+                        val userContent = if (apiProtocol == "responses") {
+                            val inp = body.getJSONArray("input")
+                            val last = inp.getJSONObject(inp.length() - 1)
+                            val contentArr = last.getJSONArray("content")
+                            (0 until contentArr.length())
+                                .map { contentArr.getJSONObject(it) }
+                                .first { part ->
+                                    val type = part.optString("type")
+                                    (type == "input_text" || type == "output_text" || type == "text") &&
+                                        part.has("text")
+                                }
+                                .getString("text")
+                        } else {
+                            val messages = body.getJSONArray("messages")
+                            messages.getJSONObject(messages.length() - 1).getString("content")
+                        }
                         val data = JSONObject(userContent)
                         val segments = data.getJSONArray("segments")
                         val translations = JSONArray()
@@ -253,37 +490,70 @@ class AidokuFullPipelineParityTest {
                             seenSegments += source
                             val item = JSONObject()
                                 .put("id", id)
-                                .put("text", "번역된 대사 ${i + 1}")
+                                .put("text", overrideTranslationText ?: "번역된 대사 ${i + 1}")
                             if (expectsType) item.put("type", "dialogue")
                             translations.put(item)
                         }
                         val envelope = JSONObject().put("translations", translations)
-                        if (expectsTerms) envelope.put("terms", JSONArray())
+                        if (expectsTerms) {
+                            val termsArr = JSONArray()
+                            for ((src, dst) in termsToEmit) {
+                                termsArr.put(JSONObject().put("source", src).put("target", dst))
+                            }
+                            envelope.put("terms", termsArr)
+                        }
 
-                        val response = JSONObject()
-                            .put("id", "mock-${receipts.incrementAndGet()}")
-                            .put(
-                                "choices",
-                                JSONArray().put(
+                        val responseObj = if (apiProtocol == "responses") {
+                            JSONObject()
+                                .put("id", "resp-${receipts.incrementAndGet()}")
+                                .put("status", "completed")
+                                .put(
+                                    "output",
+                                    JSONArray().put(
+                                        JSONObject()
+                                            .put("type", "message")
+                                            .put("role", "assistant")
+                                            .put(
+                                                "content",
+                                                JSONArray().put(
+                                                    JSONObject()
+                                                        .put("type", "output_text")
+                                                        .put("text", envelope.toString()),
+                                                ),
+                                            ),
+                                    ),
+                                )
+                                .put(
+                                    "usage",
                                     JSONObject()
-                                        .put("index", 0)
-                                        .put("finish_reason", "stop")
-                                        .put(
-                                            "message",
-                                            JSONObject()
-                                                .put("role", "assistant")
-                                                .put("content", envelope.toString()),
-                                        ),
-                                ),
-                            )
-                            .put(
-                                "usage",
-                                JSONObject()
-                                    .put("prompt_tokens", 120)
-                                    .put("completion_tokens", 48),
-                            )
-                            .toString()
-                            .toByteArray(Charsets.UTF_8)
+                                        .put("input_tokens", 120)
+                                        .put("output_tokens", 48),
+                                )
+                        } else {
+                            JSONObject()
+                                .put("id", "mock-${receipts.incrementAndGet()}")
+                                .put(
+                                    "choices",
+                                    JSONArray().put(
+                                        JSONObject()
+                                            .put("index", 0)
+                                            .put("finish_reason", "stop")
+                                            .put(
+                                                "message",
+                                                JSONObject()
+                                                    .put("role", "assistant")
+                                                    .put("content", envelope.toString()),
+                                            ),
+                                    ),
+                                )
+                                .put(
+                                    "usage",
+                                    JSONObject()
+                                        .put("prompt_tokens", 120)
+                                        .put("completion_tokens", 48),
+                                )
+                        }
+                        val response = responseObj.toString().toByteArray(Charsets.UTF_8)
 
                         val output = socket.getOutputStream()
                         output.write(

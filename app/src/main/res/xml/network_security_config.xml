@@ -23,10 +23,13 @@
         <domain includeSubdomains="true">algolia.net</domain>
         <domain includeSubdomains="true">algolianet.com</domain>
         <domain includeSubdomains="true">shikimori.one</domain>
+        <domain includeSubdomains="true">shikimori.io</domain>
         <domain includeSubdomains="true">bgm.tv</domain>
+        <domain includeSubdomains="true">bangumi.tv</domain>
         <domain includeSubdomains="true">mangaupdates.com</domain>
         <domain includeSubdomains="true">hikka.io</domain>
         <domain includeSubdomains="true">mangabaka.dev</domain>
+        <domain includeSubdomains="true">mangabaka.org</domain>
         <domain includeSubdomains="true">openai.com</domain>
         <domain includeSubdomains="true">anthropic.com</domain>
         <domain includeSubdomains="true">generativelanguage.googleapis.com</domain>

@@ -176,6 +176,9 @@ class MangaScreen(
             onCoverClicked = viewModel::showCoverDialog,
             onShareClicked = { shareManga(context, viewModel.manga, viewModel.source) }.takeIf { isHttpSource },
             onDownloadActionClicked = viewModel::runDownloadAction.takeIf { !successState.source.isLocalOrStub() },
+            onBatchTranslateActionClicked = viewModel::runBatchTranslateAction.takeIf {
+                translationMasterEnabled && successState.source !is tachiyomi.domain.source.model.StubSource
+            },
             onEditCategoryClicked = viewModel::showChangeCategoryDialog.takeIf { successState.manga.favorite },
             onEditFetchIntervalClicked = viewModel::showSetFetchIntervalDialog.takeIf {
                 successState.manga.favorite

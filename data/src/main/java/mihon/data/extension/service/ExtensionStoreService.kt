@@ -134,6 +134,7 @@ class ExtensionStoreService private constructor(
                 }
                 decodeObject<NetworkExtensionStore.ExtensionList>(payload)
                     .toAvailableExtensions(store)
+                    .also(::enforceExtensionListCap)
             } else if (!store.isLegacy) {
                 val indexUrl = validateStoreUrl(store.indexUrl)
                 val payload = executeGet(indexUrl).use { readBoundedPayload(it) }
@@ -143,6 +144,7 @@ class ExtensionStoreService private constructor(
                 decodeObject<NetworkExtensionStore>(payload)
                     .extensionList!!
                     .toAvailableExtensions(store)
+                    .also(::enforceExtensionListCap)
             } else {
                 validateStoreUrl(store.indexUrl)
                 val storeBaseUrl = store.indexUrl.removeSuffix("/repo.json")
@@ -152,6 +154,11 @@ class ExtensionStoreService private constructor(
                     throw EOFException("Extension store response is empty")
                 }
                 json.decodeFromBufferedSource<List<NetworkLegacyExtension>>(Buffer().write(payload))
+                    .also {
+                        if (it.size > MAX_EXTENSIONS_COUNT) {
+                            throw IOException("Extension store returned too many extensions ($MAX_EXTENSIONS_COUNT)")
+                        }
+                    }
                     .map { it.toAvailableExtension(store, storeBaseUrl) }
             }
             Result.success(extensions)
@@ -268,6 +275,12 @@ class ExtensionStoreService private constructor(
         return sink.readByteArray()
     }
 
+    private fun enforceExtensionListCap(extensions: List<Extension.Available>) {
+        if (extensions.size > MAX_EXTENSIONS_COUNT) {
+            throw IOException("Extension store returned too many extensions ($MAX_EXTENSIONS_COUNT)")
+        }
+    }
+
     private fun BufferedSource.isGzipped(): Boolean {
         return peek().use { peeked ->
             try {
@@ -308,6 +321,7 @@ class ExtensionStoreService private constructor(
         const val MAX_RESPONSE_BYTES = 16L * 1024L * 1024L
         const val MAX_INDEX_V2_HOPS = 4
         const val MAX_HTTP_REDIRECTS = 5
+        const val MAX_EXTENSIONS_COUNT = 20_000
 
         private const val GZIP_OVERHEAD_BYTES = 64L * 1024L
         private const val READ_CHUNK_BYTES = 8_192L

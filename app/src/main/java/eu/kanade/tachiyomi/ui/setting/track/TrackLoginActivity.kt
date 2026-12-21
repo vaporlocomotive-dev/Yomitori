@@ -22,8 +22,6 @@ class TrackLoginActivity : BaseOAuthLoginActivity() {
                 data = data,
                 callbacks = TrackOAuthCallbacks(
                     isAvailable = trackerManager::isAvailable,
-                    consumeAniListState = trackerManager.aniList::consumeOAuthState,
-                    loginAniList = { trackerManager.aniList.login(it) },
                     consumeMangaBakaState = trackerManager.mangaBaka::consumeOAuthState,
                     clearMangaBakaPendingAuth = trackerManager.mangaBaka::clearPendingAuth,
                     loginMangaBaka = { trackerManager.mangaBaka.login(it) },
@@ -71,13 +69,6 @@ class TrackLoginActivity : BaseOAuthLoginActivity() {
             callbacks: TrackOAuthCallbacks,
         ) {
             when (host) {
-                "anilist-auth" -> handleStateProtectedCallback(
-                    providerName = "AniList",
-                    credential = data["access_token"],
-                    state = data["state"],
-                    consumeState = callbacks.consumeAniListState,
-                    login = callbacks.loginAniList,
-                )
                 "mangabaka-auth" -> handleStateProtectedCallback(
                     providerName = "MangaBaka",
                     credential = data["code"],
@@ -167,8 +158,6 @@ class TrackLoginActivity : BaseOAuthLoginActivity() {
 
 internal class TrackOAuthCallbacks(
     val isAvailable: (Long) -> Boolean,
-    val consumeAniListState: (String?) -> Boolean,
-    val loginAniList: suspend (String) -> Unit,
     val consumeMangaBakaState: (String?) -> Boolean,
     val clearMangaBakaPendingAuth: () -> Unit = {},
     val loginMangaBaka: suspend (String) -> Unit,

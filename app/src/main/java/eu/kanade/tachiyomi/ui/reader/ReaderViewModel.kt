@@ -1704,7 +1704,13 @@ class ReaderViewModel @JvmOverloads constructor(
      */
     private fun cancelQueuedDownloads(currentChapter: ReaderChapter): Download? {
         val id = currentChapter.chapter.id ?: return null
-        if (translationManager.isPendingTranslate(id) || translationManager.isPendingNight(id)) return null
+        if (
+            translationManager.isPendingTranslate(id) ||
+            translationManager.isPendingBatchTranslate(id) ||
+            translationManager.isPendingNight(id)
+        ) {
+            return null
+        }
         return downloadManager.getQueuedDownloadOrNull(id)?.also {
             downloadManager.cancelQueuedDownloads(listOf(it))
         }
@@ -2966,8 +2972,12 @@ class ReaderViewModel @JvmOverloads constructor(
             val retained = online?.retainPage(page)
 
             var failureCode: TranslationFailureCode? = null
+            val readingDirection = ReadingDirectionMapping.fromFlags(
+                manga.readingMode.toInt(),
+                readerPreferences.defaultReadingMode.get(),
+            )
             suspend fun reRender(dir: UniFile, name: String) =
-                pageTranslator.reRenderPage(dir, name, method) { failureCode = it }
+                pageTranslator.reRenderPage(dir, name, method, readingDirection) { failureCode = it }
 
             // A failed write can restore the original file, so the visible holder must reload it too.
             suspend fun finish(ok: Boolean) {

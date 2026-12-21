@@ -20,8 +20,6 @@ import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.injectLazy
 import java.io.IOException
 
-private const val READLIST_API = "/api/v1/readlists"
-
 class KomgaApi(
     private val trackId: Long,
     private val client: OkHttpClient,
@@ -38,15 +36,16 @@ class KomgaApi(
     suspend fun getTrackSearch(url: String): TrackSearch =
         withIOContext {
             try {
-                val validatedUrl = requireValidKomgaUrl(url).toString().trimEnd('/')
+                val validatedHttpUrl = requireValidKomgaUrl(url)
+                val validatedUrl = validatedHttpUrl.toString().trimEnd('/')
                 val track = with(json) {
-                    if (validatedUrl.contains(READLIST_API)) {
-                        client.newCall(GET(validatedUrl, headers))
+                    if (isReadListApiUrl(validatedHttpUrl)) {
+                        client.newCall(GET(validatedHttpUrl, headers))
                             .awaitSuccess()
                             .parseAs<ReadListDto>()
                             .toTrack()
                     } else {
-                        client.newCall(GET(validatedUrl, headers))
+                        client.newCall(GET(validatedHttpUrl, headers))
                             .awaitSuccess()
                             .parseAs<SeriesDto>()
                             .toTrack()
@@ -56,13 +55,13 @@ class KomgaApi(
                 val progress = client
                     .newCall(
                         GET(
-                            "${validatedUrl.replace("/api/v1/series/", "/api/v2/series/")}/read-progress/tachiyomi",
+                            buildReadProgressUrl(validatedHttpUrl),
                             headers,
                         ),
                     )
                     .awaitSuccess().let {
                         with(json) {
-                            if (validatedUrl.contains("/api/v1/series/")) {
+                            if (isSeriesApiUrl(validatedHttpUrl)) {
                                 it.parseAs<ReadProgressV2Dto>()
                             } else {
                                 it.parseAs<ReadProgressDto>().toV2()
@@ -71,7 +70,7 @@ class KomgaApi(
                     }
 
                 track.apply {
-                    cover_url = "$validatedUrl/thumbnail"
+                    cover_url = buildThumbnailUrl(validatedHttpUrl).toString()
                     tracking_url = validatedUrl
                     total_chapters = progress.maxNumberSort.toLong()
                     status = when (progress.booksCount) {
@@ -88,15 +87,16 @@ class KomgaApi(
         }
 
     suspend fun updateProgress(track: Track): Track {
-        val validatedUrl = requireValidKomgaUrl(track.tracking_url).toString().trimEnd('/')
-        val payload = if (validatedUrl.contains("/api/v1/series/")) {
+        val validatedHttpUrl = requireValidKomgaUrl(track.tracking_url)
+        val validatedUrl = validatedHttpUrl.toString().trimEnd('/')
+        val payload = if (isSeriesApiUrl(validatedHttpUrl)) {
             json.encodeToString(ReadProgressUpdateV2Dto(track.last_chapter_read))
         } else {
             json.encodeToString(ReadProgressUpdateDto(track.last_chapter_read.toInt()))
         }
         client.newCall(
             Request.Builder()
-                .url("${validatedUrl.replace("/api/v1/series/", "/api/v2/series/")}/read-progress/tachiyomi")
+                .url(buildReadProgressUrl(validatedHttpUrl))
                 .headers(headers)
                 .put(payload.toRequestBody("application/json".toMediaType()))
                 .build(),
@@ -130,11 +130,73 @@ class KomgaApi(
                 parsed.host.isBlank() ||
                 parsed.username.isNotEmpty() ||
                 parsed.password.isNotEmpty() ||
+                parsed.encodedQuery != null ||
                 parsed.fragment != null
             ) {
                 throw IOException("Invalid Komga URL")
             }
-            return parsed
+            val segments = parsed.pathSegments.filter { it.isNotEmpty() }
+            if (segments.isEmpty()) {
+                throw IOException("Invalid Komga URL")
+            }
+            return HttpUrl.Builder()
+                .scheme(parsed.scheme)
+                .host(parsed.host)
+                .port(parsed.port)
+                .apply {
+                    segments.forEach { addPathSegment(it) }
+                }
+                .build()
+        }
+
+        internal fun isReadListApiUrl(url: HttpUrl): Boolean =
+            findPathSequenceIndex(url.pathSegments.filter { it.isNotEmpty() }, listOf("api", "v1", "readlists")) >= 0
+
+        internal fun isSeriesApiUrl(url: HttpUrl): Boolean {
+            val segments = url.pathSegments.filter { it.isNotEmpty() }
+            val idx = findPathSequenceIndex(segments, listOf("api", "v1", "series"))
+            return idx >= 0 && idx + 3 < segments.size
+        }
+
+        internal fun buildReadProgressUrl(url: HttpUrl): HttpUrl {
+            val segments = url.pathSegments.filter { it.isNotEmpty() }.toMutableList()
+            val idx = findPathSequenceIndex(segments, listOf("api", "v1", "series"))
+            if (idx >= 0 && idx + 3 < segments.size) {
+                segments[idx + 1] = "v2"
+            }
+            return HttpUrl.Builder()
+                .scheme(url.scheme)
+                .host(url.host)
+                .port(url.port)
+                .apply {
+                    segments.forEach { addPathSegment(it) }
+                    addPathSegment("read-progress")
+                    addPathSegment("tachiyomi")
+                }
+                .build()
+        }
+
+        internal fun buildThumbnailUrl(url: HttpUrl): HttpUrl {
+            val segments = url.pathSegments.filter { it.isNotEmpty() }
+            return HttpUrl.Builder()
+                .scheme(url.scheme)
+                .host(url.host)
+                .port(url.port)
+                .apply {
+                    segments.forEach { addPathSegment(it) }
+                    addPathSegment("thumbnail")
+                }
+                .build()
+        }
+
+        private fun findPathSequenceIndex(segments: List<String>, sequence: List<String>): Int {
+            if (segments.size < sequence.size) return -1
+            for (i in 0..(segments.size - sequence.size)) {
+                if (sequence.indices.all { offset -> segments[i + offset] == sequence[offset] }) {
+                    return i
+                }
+            }
+            return -1
         }
 
         internal fun redactUrl(rawUrl: String): String {

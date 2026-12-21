@@ -110,8 +110,14 @@ class AlphaWriteBackTest {
     }
 
     private fun encode(translator: PageTranslator, name: String?, source: Bitmap): ByteArray = try {
-        PageTranslator::class.java.getDeclaredMethod("encodePage", String::class.java, Bitmap::class.java)
-            .apply { isAccessible = true }.invoke(translator, name, source) as ByteArray
+        val maxBytes = PageTranslator::class.java.getDeclaredField("MAX_PAGE_BYTES")
+            .apply { isAccessible = true }.getInt(null)
+        PageTranslator::class.java.getDeclaredMethod(
+            "encodePage",
+            String::class.java,
+            Bitmap::class.java,
+            Int::class.javaPrimitiveType,
+        ).apply { isAccessible = true }.invoke(translator, name, source, maxBytes) as ByteArray
     } catch (failure: InvocationTargetException) {
         throw checkNotNull(failure.cause)
     }

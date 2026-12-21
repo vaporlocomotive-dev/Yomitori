@@ -24,11 +24,14 @@ import kotlinx.serialization.json.putJsonObject
 import okhttp3.CacheControl
 import okhttp3.FormBody
 import okhttp3.Headers.Companion.headersOf
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import tachiyomi.core.common.util.lang.withIOContext
 import uy.kohesive.injekt.injectLazy
+import java.io.IOException
 
 class BangumiApi(
     private val trackId: Long,
@@ -114,7 +117,7 @@ class BangumiApi(
 
     suspend fun statusLibManga(track: Track, username: String): Track? {
         return withIOContext {
-            val url = "$API_URL/v0/users/$username/collections/${track.remote_id}"
+            val url = buildUserCollectionUrl(username, track.remote_id).toString()
             with(json) {
                 try {
                     authClient.newCall(GET(url, cache = CacheControl.FORCE_NETWORK))
@@ -190,9 +193,33 @@ class BangumiApi(
 
         private const val APP_JSON = "application/json"
         private val userAgent =
-            "hvboq/Yomitori/v${BuildConfig.VERSION_NAME} (Android) (https://github.com/hvboq/Yomitori)"
+            "vaporlocomotive-dev/Yomitori/v${BuildConfig.VERSION_NAME} (Android) (https://github.com/vaporlocomotive-dev/Yomitori)"
 
         private val oauthState = OAuthState()
+
+        internal fun buildUserCollectionUrl(username: String, remoteId: Long): HttpUrl {
+            val trimmed = username.trim()
+            if (
+                trimmed.isEmpty() ||
+                trimmed == "." ||
+                trimmed == ".." ||
+                '/' in trimmed ||
+                '\\' in trimmed ||
+                '?' in trimmed ||
+                '#' in trimmed ||
+                trimmed.any(Char::isISOControl)
+            ) {
+                throw IOException("Invalid Bangumi username")
+            }
+            return API_URL.toHttpUrl()
+                .newBuilder()
+                .addPathSegment("v0")
+                .addPathSegment("users")
+                .addPathSegment(trimmed)
+                .addPathSegment("collections")
+                .addPathSegment(remoteId.toString())
+                .build()
+        }
 
         internal fun authUrlParameters(): Map<String, String> = linkedMapOf(
             "client_id" to CLIENT_ID,

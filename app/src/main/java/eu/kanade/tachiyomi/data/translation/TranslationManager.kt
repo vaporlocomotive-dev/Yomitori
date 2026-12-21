@@ -179,6 +179,7 @@ class TranslationManager(private val context: Context) {
     private var nightPauseTouchedBeforeRestore = false
     private val resumedMangaKeysBeforeRestore = mutableSetOf<QueuePoolKey>()
     private val clearedPendingTranslateBeforeRestore = mutableSetOf<Long>()
+    private val clearedPendingBatchTranslateBeforeRestore = mutableSetOf<Long>()
     private val clearedPendingNightBeforeRestore = mutableSetOf<Long>()
 
     /**
@@ -270,6 +271,7 @@ class TranslationManager(private val context: Context) {
      * 超過 [PENDING_MARK_TTL_MS] 的（下載早就被取消的章，別讓多年後的一次下載還被當成「要翻」）。
      */
     private val pendingTranslate = HashMap<Long, Long>()
+    private val pendingBatchTranslate = HashMap<Long, Long>()
     private val pendingTranslationDispatch = PendingTranslationDispatch(trackDownloadCancellation = true)
     private val sessionChapterManga = HashMap<Long, Long>()
     private var activeTranslateRun: Pair<Entry, CompletableDeferred<Unit>>? = null
@@ -303,12 +305,46 @@ class TranslationManager(private val context: Context) {
         if (removed) persist()
     }
 
+    /** Mark chapters to be queued for translation (in normal FIFO order) once their downloads finish. */
+    fun markForBatchTranslate(chapterIds: Collection<Long>) {
+        if (chapterIds.isEmpty()) return
+        val now = System.currentTimeMillis()
+        for (chapterId in chapterIds) {
+            pendingTranslationDispatch.mark(chapterId) {
+                synchronized(lock) {
+                    if (!restored) clearedPendingBatchTranslateBeforeRestore.remove(chapterId)
+                    pendingBatchTranslate[chapterId] = now
+                }
+            }
+        }
+        persist()
+    }
+
+    fun isPendingBatchTranslate(chapterId: Long): Boolean = synchronized(lock) { chapterId in pendingBatchTranslate }
+
+    fun clearPendingBatch(chapterId: Long) {
+        val removed = synchronized(lock) {
+            if (!restored) clearedPendingBatchTranslateBeforeRestore.add(chapterId)
+            pendingBatchTranslate.remove(chapterId) != null
+        }
+        if (removed) persist()
+    }
+
+    /** Clears only a pending batch-translation mark inside the download dispatch boundary. */
+    fun cancelPendingBatch(chapterId: Long) = pendingTranslationDispatch.cancel(
+        chapterId,
+        hasPending = { isPendingBatchTranslate(chapterId) },
+    ) {
+        clearPendingBatch(chapterId)
+    }
+
     /** Reader stop and completion enqueue share a boundary; stale pending reads cannot enqueue afterward. */
     fun cancelPendingTranslation(chapterId: Long) = pendingTranslationDispatch.cancel(
         chapterId,
-        hasPending = { isPendingTranslate(chapterId) },
+        hasPending = { isPendingTranslate(chapterId) || isPendingBatchTranslate(chapterId) },
     ) {
         clearPending(chapterId)
+        clearPendingBatch(chapterId)
         cancelTranslation(listOf(chapterId))
     }
 
@@ -318,6 +354,7 @@ class TranslationManager(private val context: Context) {
     internal fun onDownloadedForTranslationOutcome(manga: Manga, chapter: Chapter): PendingTranslationDispatch.Outcome =
         pendingTranslationDispatch.onDownloadedOutcome(chapter.id) {
             val pending = isPendingTranslate(chapter.id)
+            val pendingBatch = !pending && isPendingBatchTranslate(chapter.id)
             if (pending) {
                 // This intent predates the completed download. Retain it as a durable QUEUE entry
                 // even while the master switch is OFF; admission itself must not start work then.
@@ -328,6 +365,16 @@ class TranslationManager(private val context: Context) {
                     method = liveInpaintMethod(),
                 )
                 clearPending(chapter.id)
+                clearPendingBatch(chapter.id)
+                true
+            } else if (pendingBatch) {
+                enqueueTranslations(
+                    manga,
+                    listOf(chapter),
+                    atFront = false,
+                    method = translationPreferences.inpaintMethod.get(),
+                )
+                clearPendingBatch(chapter.id)
                 true
             } else if (isReady() && !isSourceExcluded(manga)) {
                 translate(manga, listOf(chapter))
@@ -592,9 +639,11 @@ class TranslationManager(private val context: Context) {
         ids.forEach { id ->
             if (!restored) {
                 if (clearedPendingTranslateBeforeRestore.add(id)) cleared = true
+                if (clearedPendingBatchTranslateBeforeRestore.add(id)) cleared = true
                 if (clearedPendingNightBeforeRestore.add(id)) cleared = true
             }
             if (pendingTranslate.remove(id) != null) cleared = true
+            if (pendingBatchTranslate.remove(id) != null) cleared = true
             if (pendingNight.remove(id) != null) cleared = true
         }
         return cleared
@@ -785,7 +834,11 @@ class TranslationManager(private val context: Context) {
     private fun persistLocked() {
         var marks = TranslationStore.PendingMarks()
         val snapshot = synchronized(lock) {
-            marks = TranslationStore.PendingMarks(translate = HashMap(pendingTranslate), night = HashMap(pendingNight))
+            marks = TranslationStore.PendingMarks(
+                translate = HashMap(pendingTranslate),
+                night = HashMap(pendingNight),
+                batchTranslate = HashMap(pendingBatchTranslate),
+            )
             entries.map {
                 TranslationStore.Saved(
                     mangaId = it.manga.id,
@@ -910,6 +963,11 @@ class TranslationManager(private val context: Context) {
                                 pendingTranslate.putIfAbsent(id, at)
                             }
                         }
+                        marks.batchTranslate.forEach { (id, at) ->
+                            if (id !in clearedPendingBatchTranslateBeforeRestore) {
+                                pendingBatchTranslate.putIfAbsent(id, at)
+                            }
+                        }
                         marks.night.forEach { (id, at) ->
                             if (id !in clearedPendingNightBeforeRestore) {
                                 pendingNight.putIfAbsent(id, at)
@@ -919,6 +977,7 @@ class TranslationManager(private val context: Context) {
                         nightPauseTouchedBeforeRestore = false
                         resumedMangaKeysBeforeRestore.clear()
                         clearedPendingTranslateBeforeRestore.clear()
+                        clearedPendingBatchTranslateBeforeRestore.clear()
                         clearedPendingNightBeforeRestore.clear()
                         restored = true
                     }
@@ -2194,7 +2253,13 @@ class TranslationManager(private val context: Context) {
             // Commit successful pages even when another eligible page failed and the chapter needs a retry.
             suspend fun reRender(chapterDir: UniFile): ProcessResult {
                 var failure: TranslationFailureCode? = null
-                val rendered = pageTranslator.reRenderChapter(chapterDir, method, onProgress, shouldStop) {
+                val rendered = pageTranslator.reRenderChapter(
+                    chapterDir,
+                    method,
+                    onProgress,
+                    shouldStop,
+                    readingDirection = readingDirection,
+                ) {
                     failure = it
                 }
                 synchronized(lock) {

@@ -123,12 +123,13 @@ class ModelDownloadManager internal constructor(
                 val models = manifest
                     .filter { group in TranslationEngineConfig.groupsOfRole(it.role) }
                     .sortedBy { if (TranslationEngineConfig.isNgramBin(it.name)) 1 else 0 }
+                val (optionalModels, requiredModels) = models.partition {
+                    TranslationEngineConfig.isNgramBin(it.name)
+                }
                 val dir = TranslationEngineConfig.downloadedDir(context)
                 val total = models.sumOf { it.size }.coerceAtLeast(1)
                 var completed = 0L
-                ensureModels(models, dir, { published ->
-                    recordChange(ModelGroup.TRANSLATION in TranslationEngineConfig.groupsOfRole(published.role))
-                }) { p ->
+                val onProgress: (ModelProgress) -> Unit = { p ->
                     when (p) {
                         is ModelProgress.Downloading -> {
                             val pct = ((completed + p.bytes) * 100 / total).toInt().coerceIn(0, 100)
@@ -168,6 +169,36 @@ class ModelDownloadManager internal constructor(
                             )
                         }
                         is ModelProgress.Failed -> Unit // 例外會由下面 catch 統一處理
+                    }
+                }
+                if (requiredModels.isNotEmpty()) {
+                    ensureModels(
+                        requiredModels,
+                        dir,
+                        { published ->
+                            recordChange(ModelGroup.TRANSLATION in TranslationEngineConfig.groupsOfRole(published.role))
+                        },
+                        onProgress,
+                    )
+                }
+                if (optionalModels.isNotEmpty()) {
+                    try {
+                        ensureModels(
+                            optionalModels,
+                            dir,
+                            { published ->
+                                recordChange(
+                                    ModelGroup.TRANSLATION in TranslationEngineConfig.groupsOfRole(published.role),
+                                )
+                            },
+                            onProgress,
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (err: Error) {
+                        throw err
+                    } catch (t: Exception) {
+                        logcat(LogPriority.WARN, t) { "選配語言模型下載失敗，不影響主要翻譯模型：${t.message}" }
                     }
                 }
                 // 清掉不在 manifest 內的殘留檔：v1→v2 換了檔名（lama-manga.onnx / comictextdetector.pt.onnx /
@@ -353,7 +384,7 @@ class ModelDownloadManager internal constructor(
 
     private companion object {
         const val MANIFEST_URL =
-            "https://raw.githubusercontent.com/hvboq/yomitori-engine/models-v6/models.json"
+            "https://raw.githubusercontent.com/vaporlocomotive-dev/yomitori-engine/models-v6/models.json"
 
         /** 引擎 [ModelDownloader] 的 HTTP 失敗訊息格式：`HTTP <狀態碼>`。 */
         val HTTP_STATUS = Regex("""HTTP (\d+)""")

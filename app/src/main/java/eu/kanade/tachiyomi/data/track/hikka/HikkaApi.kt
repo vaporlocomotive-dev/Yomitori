@@ -24,18 +24,23 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.Headers
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import tachiyomi.core.common.util.lang.withIOContext
 import uy.kohesive.injekt.injectLazy
+import java.io.IOException
 import tachiyomi.domain.track.model.Track as DomainTrack
 
 class HikkaApi(
     private val trackId: Long,
-    private val client: OkHttpClient,
+    baseClient: OkHttpClient,
     interceptor: HikkaInterceptor,
 ) {
+    private val client = createHikkaClient(baseClient)
     suspend fun getCurrentUser(accessToken: String? = null): HKUser {
         return withIOContext {
             val request = Request.Builder()
@@ -109,8 +114,7 @@ class HikkaApi(
 
     suspend fun getRead(track: Track): HKRead? {
         return withIOContext {
-            val slug = track.tracking_url.split("/")[4]
-            val url = "$BASE_API_URL/read/manga/$slug".toUri().buildUpon().build()
+            val url = buildReadMangaUrl(extractMangaSlug(track.tracking_url))
             with(json) {
                 try {
                     authClient.newCall(GET(url.toString()))
@@ -129,9 +133,7 @@ class HikkaApi(
 
     suspend fun getManga(track: Track): TrackSearch {
         return withIOContext {
-            val slug = track.tracking_url.split("/")[4]
-            val url = "$BASE_API_URL/manga/$slug".toUri().buildUpon()
-                .build()
+            val url = buildMangaUrl(extractMangaSlug(track.tracking_url))
 
             with(json) {
                 authClient.newCall(GET(url.toString()))
@@ -144,10 +146,7 @@ class HikkaApi(
 
     suspend fun deleteUserManga(track: DomainTrack) {
         return withIOContext {
-            val slug = track.remoteUrl.split("/")[4]
-
-            val url = "$BASE_API_URL/read/manga/$slug".toUri().buildUpon()
-                .build()
+            val url = buildReadMangaUrl(extractMangaSlug(track.remoteUrl))
 
             authClient.newCall(DELETE(url.toString()))
                 .awaitSuccess()
@@ -156,10 +155,7 @@ class HikkaApi(
 
     suspend fun addUserManga(track: Track): Track {
         return withIOContext {
-            val slug = track.tracking_url.split("/")[4]
-
-            val url = "$BASE_API_URL/read/manga/$slug".toUri().buildUpon()
-                .build()
+            val url = buildReadMangaUrl(extractMangaSlug(track.tracking_url))
 
             var rereads = getRead(track)?.rereads ?: 0
             if (track.status == Hikka.REREADING && rereads == 0) {
@@ -201,6 +197,70 @@ class HikkaApi(
         private const val CLIENT_SECRET = BuildConfig.HIKKA_CLIENT_SECRET
 
         private const val LOGIN_WINDOW_NANOS = 10L * 60L * 1_000_000_000L
+        private const val MAX_SLUG_LENGTH = 256
+
+        internal fun createHikkaClient(baseClient: OkHttpClient): OkHttpClient {
+            return baseClient.newBuilder()
+                .followSslRedirects(false)
+                .addNetworkInterceptor { chain ->
+                    val request = chain.request()
+                    if (!HikkaInterceptor.isAllowedHikkaApiUrl(request.url)) {
+                        throw IOException("Refusing to send Hikka API request to untrusted URL")
+                    }
+                    chain.proceed(request)
+                }
+                .build()
+        }
+
+        internal fun extractMangaSlug(trackingUrl: String): String {
+            if (trackingUrl.any(Char::isISOControl)) {
+                throw IOException("Invalid Hikka tracking URL")
+            }
+            val parsed = trackingUrl.trim().toHttpUrlOrNull()
+                ?: throw IOException("Invalid Hikka tracking URL")
+            val hostAllowed = parsed.host.equals("hikka.io", ignoreCase = true) ||
+                parsed.host.equals("www.hikka.io", ignoreCase = true)
+            if (
+                !parsed.isHttps ||
+                !hostAllowed ||
+                parsed.username.isNotEmpty() ||
+                parsed.password.isNotEmpty()
+            ) {
+                throw IOException("Invalid Hikka tracking URL")
+            }
+            val segments = parsed.pathSegments.filter { it.isNotEmpty() }
+            if (segments.size != 2 || !segments[0].equals("manga", ignoreCase = true)) {
+                throw IOException("Invalid Hikka manga path")
+            }
+            val slug = segments[1]
+            if (
+                slug.isBlank() ||
+                slug.length > MAX_SLUG_LENGTH ||
+                slug == "." ||
+                slug == ".." ||
+                '/' in slug ||
+                '\\' in slug ||
+                '?' in slug ||
+                '#' in slug ||
+                slug.any(Char::isISOControl)
+            ) {
+                throw IOException("Invalid Hikka manga slug")
+            }
+            return slug
+        }
+
+        internal fun buildMangaUrl(slug: String): HttpUrl = BASE_API_URL.toHttpUrl()
+            .newBuilder()
+            .addPathSegment("manga")
+            .addPathSegment(slug)
+            .build()
+
+        internal fun buildReadMangaUrl(slug: String): HttpUrl = BASE_API_URL.toHttpUrl()
+            .newBuilder()
+            .addPathSegment("read")
+            .addPathSegment("manga")
+            .addPathSegment(slug)
+            .build()
 
         // shortcut: Hikka does not echo OAuth state; replace this gate if the provider adds state or PKCE.
         private val pendingLoginLock = Any()

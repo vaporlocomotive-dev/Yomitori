@@ -21,7 +21,7 @@ import java.io.InputStream
  */
 internal class ArchivePageLoader(
     private val reader: ArchiveReader,
-    private val maxEntries: Int = ArchiveReader.MAX_ENTRIES,
+    private val maxEntries: Int = SafeArchiveRewrite.MAX_ENTRIES,
     private val maxImageProbes: Int = ArchiveReader.MAX_IMAGE_PROBES,
     private val isImageStream: (InputStream) -> Boolean = { ImageUtil.findImageType(it) != null },
 ) : PageLoader() {

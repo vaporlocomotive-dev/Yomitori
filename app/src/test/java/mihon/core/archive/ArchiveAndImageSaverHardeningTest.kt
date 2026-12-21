@@ -58,6 +58,24 @@ class ArchiveAndImageSaverHardeningTest {
 
         ImageSaver.buildImageFilename("...", "png") shouldBe "(invalid).png"
         ImageSaver.buildImageFilename("chapter/1:2", "jpg") shouldBe "chapter_1_2.jpg"
+        ImageSaver.buildImageFilename("safe", "../../evil.sh") shouldBe "safe.evilsh"
+        ImageSaver.buildImageFilename("safe", "p/n\\g") shouldBe "safe.png"
+    }
+
+    @Test
+    fun `image saver rejects traversal in filename and relative picture path`() = temporary { root ->
+        for (badName in listOf("../escape.png", "sub/file.png", "sub\\file.png", "..", ".", "bad\u0000.png", "")) {
+            shouldThrow<IllegalArgumentException> {
+                ImageSaver.saveStagedToDirectory(byteArrayOf(1, 2, 3).inputStream(), root, badName)
+            }
+        }
+        for (badRel in listOf("../escape", "a/../b", "/abs", "a\\b", "C:drive", "a\u0000b", ".")) {
+            shouldThrow<IllegalArgumentException> {
+                eu.kanade.tachiyomi.data.saver.Location.Pictures.create(badRel)
+            }
+        }
+        eu.kanade.tachiyomi.data.saver.Location.Pictures.create("").relativePath shouldBe ""
+        eu.kanade.tachiyomi.data.saver.Location.Pictures.create("Manga Title").relativePath shouldBe "Manga Title"
     }
 
     @Test

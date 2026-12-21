@@ -119,6 +119,27 @@ internal fun confirmTranslationApiKeyChange(
     } ?: ApiKeySaveResult.STALE_OR_RESTORING
 }
 
+internal fun confirmTranslationFallbackApiKeyChange(
+    restoreFence: TranslationSettingsRestoreFence,
+    expectedRevision: Long,
+    targetProviderId: String,
+    newKey: String,
+    prefs: TranslationPreferences,
+): ApiKeySaveResult {
+    return restoreFence.withIdleAccess {
+        val currentFallback = prefs.fallbackProvider.get().ifBlank { prefs.provider.get() }
+        if (restoreFence.state.value.revision != expectedRevision ||
+            currentFallback != targetProviderId
+        ) {
+            ApiKeySaveResult.STALE_OR_RESTORING
+        } else if (prefs.setFallbackApiKey(targetProviderId, newKey)) {
+            ApiKeySaveResult.SAVED
+        } else {
+            ApiKeySaveResult.ENCRYPTION_FAILED
+        }
+    } ?: ApiKeySaveResult.STALE_OR_RESTORING
+}
+
 object SettingsTranslationScreen : SearchableSettings {
 
     @ReadOnlyComposable
@@ -182,16 +203,31 @@ object SettingsTranslationScreen : SearchableSettings {
         val stripPadVal = prefs.stripPad.valueForScreen(active)
         val dbnetSizeVal = prefs.dbnetSize.valueForScreen(active)
         val maskDilateVal = prefs.maskDilate.valueForScreen(active)
+        val aidokuProtocolVal = prefs.aidokuProtocol.valueForScreen(active)
+        val retryCountVal = prefs.retryCount.valueForScreen(active).coerceIn(0, 10)
+        val fallbackEnabledVal = prefs.fallbackEnabled.valueForScreen(active)
+        val fallbackProviderRaw = prefs.fallbackProvider.valueForScreen(active)
+        val fallbackApiBaseVal = prefs.fallbackApiBase.valueForScreen(active)
+        val fallbackModelVal = prefs.fallbackModel.valueForScreen(active)
+        val fallbackRetryCountVal = prefs.fallbackRetryCount.valueForScreen(active).coerceIn(0, 10)
 
         // —— 多 LLM 供應商（m-i-t 全部 + OpenRouter）+ 自動撈模型清單 ——
         val providerId = prefs.provider.valueForScreen(active)
         val providerPreset = remember(providerId) { LlmProviders.byId(providerId) }
+        val effectiveFbProviderId = fallbackProviderRaw.ifBlank { providerId }
+        val fbPreset = remember(effectiveFbProviderId) { LlmProviders.byId(effectiveFbProviderId) }
         val apiBaseVal = prefs.apiBase.valueForScreen(active)
         val apiKeyVal = if (active) prefs.apiKeyFor(providerId).collectAsState().value else ""
+        val fbApiKeyVal = if (active) prefs.fallbackApiKeyFor(effectiveFbProviderId).collectAsState().value else ""
         val modelVal = prefs.model.valueForScreen(active)
         // 顯示名走 [providerLabel]（引擎的 displayName 有幾家是寫死的中文）。
         val providerEntries = LlmProviders.ALL.associate { it.id to providerLabel(it) }.toImmutableMap()
         val providerName = providerLabel(providerPreset)
+        val fbProviderName = providerLabel(fbPreset)
+        val apiProtocolEntries = persistentMapOf(
+            "chat_completions" to stringResource(MR.strings.pref_translation_api_protocol_chat),
+            "responses" to stringResource(MR.strings.pref_translation_api_protocol_responses),
+        )
         val restoringBackup = stringResource(MR.strings.restoring_backup)
         val providerTitle = stringResource(MR.strings.pref_translation_provider)
         val providerSummary = stringResource(MR.strings.pref_translation_provider_summary)
@@ -205,6 +241,18 @@ object SettingsTranslationScreen : SearchableSettings {
             providerPreset.defaultModel,
         )
         val modelSubtitle = if (modelVal.isNotBlank()) "%s" else modelDefaultSummary.replace("%", "%%")
+        val fbProviderTitle = stringResource(MR.strings.pref_translation_fallback_provider)
+        val fbProviderSummary = stringResource(MR.strings.pref_translation_fallback_provider_summary)
+        val fbApiBaseTitle = stringResource(MR.strings.pref_translation_fallback_api_base)
+        val fbApiBaseSummary = stringResource(MR.strings.pref_translation_fallback_api_base_summary)
+        val fbApiKeyTitle = stringResource(MR.strings.pref_translation_fallback_api_key)
+        val fbApiKeySummary = stringResource(MR.strings.pref_translation_fallback_api_key_summary, fbProviderName)
+        val fbModelTitle = stringResource(MR.strings.pref_translation_fallback_model)
+        val fbModelDefaultSummary = stringResource(
+            MR.strings.pref_translation_fallback_model_default_summary,
+            fbPreset.defaultModel,
+        )
+        val fbModelSubtitle = if (fallbackModelVal.isNotBlank()) "%s" else fbModelDefaultSummary.replace("%", "%%")
         val restoreFence = remember { TranslationSettingsRestoreFence.application }
         val restoreState = if (active) restoreFence.state.collectAsState().value else restoreFence.state.value
         val modelDiscovery = remember(active, prefs, scope, context) {
@@ -717,6 +765,10 @@ object SettingsTranslationScreen : SearchableSettings {
                                                 if (endpoint.trim() != prefs.apiBase.get().trim()) {
                                                     prefs.apiKeyFor("custom").set("")
                                                     prefs.apiKeyFor("sakura").set("")
+                                                    if (prefs.fallbackApiBase.get().trim().isEmpty()) {
+                                                        prefs.fallbackApiKeyFor("custom").set("")
+                                                        prefs.fallbackApiKeyFor("sakura").set("")
+                                                    }
                                                 }
                                                 prefs.apiBase.set(endpoint)
                                                 true
@@ -825,6 +877,192 @@ object SettingsTranslationScreen : SearchableSettings {
                         subtitle = stringResource(MR.strings.pref_translation_thinking_summary),
                         titleBadge = advBadge,
                     ).takeIf { showAdvanced },
+                    Preference.PreferenceItem.SwitchPreference(
+                        preference = prefs.aidokuProtocol,
+                        title = stringResource(MR.strings.pref_translation_aidoku_protocol),
+                        subtitle = stringResource(MR.strings.pref_translation_aidoku_protocol_summary),
+                    ),
+                    Preference.PreferenceItem.ListPreference(
+                        preference = prefs.apiProtocol,
+                        entries = apiProtocolEntries,
+                        title = stringResource(MR.strings.pref_translation_api_protocol),
+                        titleBadge = advBadge,
+                    ).takeIf { showAdvanced },
+                    Preference.PreferenceItem.SliderPreference(
+                        value = retryCountVal,
+                        valueRange = 0..10,
+                        title = stringResource(MR.strings.pref_translation_retry_count),
+                        subtitle = stringResource(MR.strings.pref_translation_retry_count_desc),
+                        titleBadge = advBadge,
+                        onValueChanged = { prefs.retryCount.set(it) },
+                    ).takeIf { showAdvanced },
+                    Preference.PreferenceItem.SwitchPreference(
+                        preference = prefs.sendPageImage,
+                        title = stringResource(MR.strings.pref_translation_send_page_image),
+                        subtitle = stringResource(MR.strings.pref_translation_send_page_image_summary),
+                        titleBadge = advBadge,
+                    ).takeIf { showAdvanced && aidokuProtocolVal },
+                    Preference.PreferenceItem.SwitchPreference(
+                        preference = prefs.fallbackEnabled,
+                        title = stringResource(MR.strings.pref_translation_fallback_enabled),
+                        subtitle = stringResource(MR.strings.pref_translation_fallback_enabled_summary),
+                        titleBadge = advBadge,
+                    ).takeIf { showAdvanced },
+                    Preference.PreferenceItem.CustomPreference(
+                        title = fbProviderTitle,
+                    ) {
+                        key(restoreState.revision) {
+                            if (restoreState.activeRestores != 0) {
+                                TextPreferenceWidget(
+                                    title = fbProviderTitle,
+                                    subtitle = restoringBackup,
+                                    onPreferenceClick = null,
+                                )
+                            } else {
+                                val expectedRevision = restoreState.revision
+                                ListPreferenceWidget(
+                                    value = effectiveFbProviderId,
+                                    title = fbProviderTitle,
+                                    subtitle = fbProviderSummary.format(providerEntries[effectiveFbProviderId]),
+                                    icon = null,
+                                    entries = providerEntries,
+                                    onValueChange = { nextProvider ->
+                                        restoreFence.withIdleAccess {
+                                            if (restoreFence.state.value.revision == expectedRevision) {
+                                                if (nextProvider != prefs.fallbackProvider.get()) {
+                                                    prefs.fallbackModel.set("")
+                                                }
+                                                prefs.fallbackProvider.set(nextProvider)
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }.takeIf { showAdvanced && fallbackEnabledVal },
+                    Preference.PreferenceItem.CustomPreference(
+                        title = fbApiBaseTitle,
+                    ) {
+                        key(restoreState.revision) {
+                            if (restoreState.activeRestores != 0) {
+                                TextPreferenceWidget(
+                                    title = fbApiBaseTitle,
+                                    subtitle = restoringBackup,
+                                    onPreferenceClick = null,
+                                )
+                            } else {
+                                val expectedRevision = restoreState.revision
+                                EditTextPreferenceWidget(
+                                    title = fbApiBaseTitle,
+                                    subtitle = fbApiBaseSummary,
+                                    icon = null,
+                                    value = fallbackApiBaseVal,
+                                    allowEmpty = true,
+                                    onConfirm = { endpoint ->
+                                        restoreFence.withIdleAccess {
+                                            if (restoreFence.state.value.revision != expectedRevision) {
+                                                false
+                                            } else {
+                                                if (endpoint.trim() != prefs.fallbackApiBase.get().trim()) {
+                                                    prefs.fallbackApiKeyFor("custom").set("")
+                                                    prefs.fallbackApiKeyFor("sakura").set("")
+                                                }
+                                                prefs.fallbackApiBase.set(endpoint)
+                                                true
+                                            }
+                                        } == true
+                                    },
+                                )
+                            }
+                        }
+                    }.takeIf { showAdvanced && fallbackEnabledVal && fbPreset.baseEditable },
+                    Preference.PreferenceItem.ListPreference(
+                        preference = prefs.fallbackApiProtocol,
+                        entries = apiProtocolEntries,
+                        title = stringResource(MR.strings.pref_translation_fallback_api_protocol),
+                        titleBadge = advBadge,
+                    ).takeIf { showAdvanced && fallbackEnabledVal },
+                    Preference.PreferenceItem.CustomPreference(
+                        title = fbApiKeyTitle,
+                    ) {
+                        key(restoreState.revision, effectiveFbProviderId) {
+                            if (restoreState.activeRestores != 0) {
+                                TextPreferenceWidget(
+                                    title = fbApiKeyTitle,
+                                    subtitle = restoringBackup,
+                                    onPreferenceClick = null,
+                                )
+                            } else {
+                                val expectedRevision = restoreState.revision
+                                val targetProviderId = effectiveFbProviderId
+                                EditTextPreferenceWidget(
+                                    title = fbApiKeyTitle,
+                                    subtitle = fbApiKeySummary,
+                                    icon = null,
+                                    value = fbApiKeyVal,
+                                    allowEmpty = true,
+                                    isSecret = true,
+                                    onConfirm = { newKey ->
+                                        val result = confirmTranslationFallbackApiKeyChange(
+                                            restoreFence = restoreFence,
+                                            expectedRevision = expectedRevision,
+                                            targetProviderId = targetProviderId,
+                                            newKey = newKey,
+                                            prefs = prefs,
+                                        )
+                                        if (result == ApiKeySaveResult.ENCRYPTION_FAILED) {
+                                            context.toast(
+                                                context.ctxStringResource(
+                                                    MR.strings.pref_translation_api_key_save_failed,
+                                                ),
+                                            )
+                                        }
+                                        result == ApiKeySaveResult.SAVED
+                                    },
+                                )
+                            }
+                        }
+                    }.takeIf { showAdvanced && fallbackEnabledVal },
+                    Preference.PreferenceItem.CustomPreference(
+                        title = fbModelTitle,
+                    ) {
+                        key(restoreState.revision) {
+                            if (restoreState.activeRestores != 0) {
+                                TextPreferenceWidget(
+                                    title = fbModelTitle,
+                                    subtitle = restoringBackup,
+                                    onPreferenceClick = null,
+                                )
+                            } else {
+                                val expectedRevision = restoreState.revision
+                                EditTextPreferenceWidget(
+                                    title = fbModelTitle,
+                                    subtitle = fbModelSubtitle,
+                                    icon = null,
+                                    value = fallbackModelVal,
+                                    allowEmpty = true,
+                                    onConfirm = { newModel ->
+                                        restoreFence.withIdleAccess {
+                                            if (restoreFence.state.value.revision != expectedRevision) {
+                                                false
+                                            } else {
+                                                prefs.fallbackModel.set(newModel)
+                                                true
+                                            }
+                                        } == true
+                                    },
+                                )
+                            }
+                        }
+                    }.takeIf { showAdvanced && fallbackEnabledVal },
+                    Preference.PreferenceItem.SliderPreference(
+                        value = fallbackRetryCountVal,
+                        valueRange = 0..10,
+                        title = stringResource(MR.strings.pref_translation_fallback_retry_count),
+                        subtitle = stringResource(MR.strings.pref_translation_fallback_retry_count_desc),
+                        titleBadge = advBadge,
+                        onValueChanged = { prefs.fallbackRetryCount.set(it) },
+                    ).takeIf { showAdvanced && fallbackEnabledVal },
                 ).toImmutableList(),
             ),
             // —— 語言 ——

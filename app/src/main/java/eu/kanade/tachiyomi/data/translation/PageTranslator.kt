@@ -29,12 +29,14 @@ import eu.kanade.tachiyomi.data.nightread.NightSourceRevision
 import eu.kanade.tachiyomi.data.nightread.NightTicket
 import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.util.lang.compareToCaseInsensitiveNaturalOrder
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -44,6 +46,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import li.joye.yakuyomi.engine.AidokuReadingDirection
+import li.joye.yakuyomi.engine.AidokuRenderer
 import li.joye.yakuyomi.engine.CharSegmenter
 import li.joye.yakuyomi.engine.Detector
 import li.joye.yakuyomi.engine.FailureKind
@@ -315,86 +318,92 @@ class PageTranslator(private val context: Context) {
         var failureHttpCode: Int? = null
         var failureHttpAmbiguous = false
         var stoppedBeforeAllPages = false
-        coroutineScope {
-            for (image in pending) {
-                if (stopBeforeNextPage()) {
-                    stateMutex.withLock { stoppedBeforeAllPages = true }
-                    break
-                }
-                gate.acquire()
-                launch(Dispatchers.Default) {
-                    try {
-                        if (stopBeforeNextPage()) {
-                            stateMutex.withLock { stoppedBeforeAllPages = true }
-                            return@launch
-                        }
-                        val name = image.name ?: return@launch
-                        val attempt = translateStoredPage(
-                            chapterDir,
-                            key,
-                            image,
-                            method,
-                            false,
-                            keepMaterials,
-                            nightOnly,
-                            chapterSetup,
-                            readingDirection,
-                            shouldStop,
-                        )
-                        if (attempt.kind == AttemptKind.STOPPED) {
-                            stateMutex.withLock { stoppedBeforeAllPages = true }
-                            return@launch
-                        }
-                        // A committed partial already recorded its diagnostic under the page lock.
-                        // Publish other failures before callbacks can start a newer page operation.
-                        if (attempt.kind != AttemptKind.PARTIAL || !attempt.committed) {
-                            attempt.error?.let { reason ->
-                                pageLock(image).withLock {
-                                    recordSinglePageError(chapterDir, name, reason, attempt.diagnosticCode)
+        val errorBatch = registerChapterErrorBatch(chapterDir)
+        try {
+            coroutineScope {
+                for (image in pending) {
+                    if (stopBeforeNextPage()) {
+                        stateMutex.withLock { stoppedBeforeAllPages = true }
+                        break
+                    }
+                    gate.acquire()
+                    launch(Dispatchers.Default) {
+                        try {
+                            if (stopBeforeNextPage()) {
+                                stateMutex.withLock { stoppedBeforeAllPages = true }
+                                return@launch
+                            }
+                            val name = image.name ?: return@launch
+                            val attempt = translateStoredPage(
+                                chapterDir,
+                                key,
+                                image,
+                                method,
+                                false,
+                                keepMaterials,
+                                nightOnly,
+                                chapterSetup,
+                                readingDirection,
+                                shouldStop,
+                            )
+                            if (attempt.kind == AttemptKind.STOPPED) {
+                                stateMutex.withLock { stoppedBeforeAllPages = true }
+                                return@launch
+                            }
+                            // A committed partial already recorded its diagnostic under the page lock.
+                            // Batch chapter failures in memory under page/error locks and flush once
+                            // to avoid O(N^2) rewrites while letting newer single-page updates win.
+                            if (attempt.kind != AttemptKind.PARTIAL || !attempt.committed) {
+                                attempt.error?.let { reason ->
+                                    pageLock(image).withLock {
+                                        recordBatchedPageError(errorBatch, name, reason, attempt.diagnosticCode)
+                                    }
                                 }
                             }
-                        }
-                        attempt.materialsWarning?.let { warning ->
-                            val recordWarning = stateMutex.withLock {
-                                if (materialsWarningRecorded) {
-                                    false
-                                } else {
-                                    materialsWarningRecorded = true
-                                    true
+                            attempt.materialsWarning?.let { warning ->
+                                val recordWarning = stateMutex.withLock {
+                                    if (materialsWarningRecorded) {
+                                        false
+                                    } else {
+                                        materialsWarningRecorded = true
+                                        true
+                                    }
                                 }
+                                if (recordWarning) recordMaterialsWarning(chapterDir, warning)
                             }
-                            if (recordWarning) recordMaterialsWarning(chapterDir, warning)
-                        }
-                        stateMutex.withLock {
-                            val pageCode = attempt.chapterFailureCode()
-                            failureCode = TranslationFailureCode.merge(failureCode, pageCode)
-                            if (failureCode == TranslationFailureCode.MULTIPLE) {
-                                failureHttpCode = null
-                                failureHttpAmbiguous = true
-                            } else if (!failureHttpAmbiguous && attempt.failureHttpCode != null) {
-                                if (failureHttpCode == null || failureHttpCode == attempt.failureHttpCode) {
-                                    failureHttpCode = attempt.failureHttpCode
-                                } else {
+                            stateMutex.withLock {
+                                val pageCode = attempt.chapterFailureCode()
+                                failureCode = TranslationFailureCode.merge(failureCode, pageCode)
+                                if (failureCode == TranslationFailureCode.MULTIPLE) {
                                     failureHttpCode = null
                                     failureHttpAmbiguous = true
+                                } else if (!failureHttpAmbiguous && attempt.failureHttpCode != null) {
+                                    if (failureHttpCode == null || failureHttpCode == attempt.failureHttpCode) {
+                                        failureHttpCode = attempt.failureHttpCode
+                                    } else {
+                                        failureHttpCode = null
+                                        failureHttpAmbiguous = true
+                                    }
                                 }
+                                promptTokens += attempt.stats?.promptTokens ?: 0
+                                completionTokens += attempt.stats?.completionTokens ?: 0
+                                if (attempt.kind == AttemptKind.TRANSLATED) translated++
+                                if (attempt.kind == AttemptKind.SKIPPED || attempt.kind == AttemptKind.TOO_LARGE) {
+                                    recordedUnchangedPage = true
+                                }
+                                if (pageCode != TranslationFailureCode.UNSUPPORTED_PAGE_FORMAT) processed++
+                                onProgress(processed, total)
                             }
-                            promptTokens += attempt.stats?.promptTokens ?: 0
-                            completionTokens += attempt.stats?.completionTokens ?: 0
-                            if (attempt.kind == AttemptKind.TRANSLATED) translated++
-                            if (attempt.kind == AttemptKind.SKIPPED || attempt.kind == AttemptKind.TOO_LARGE) {
-                                recordedUnchangedPage = true
-                            }
-                            if (pageCode != TranslationFailureCode.UNSUPPORTED_PAGE_FORMAT) processed++
-                            onProgress(processed, total)
+                            // A newly journaled partial must reach chapter observers even when its display is unchanged.
+                            if (attempt.committed) onPageDone(name)
+                        } finally {
+                            gate.release()
                         }
-                        // A newly journaled partial must reach chapter observers even when its display is unchanged.
-                        if (attempt.committed) onPageDone(name)
-                    } finally {
-                        gate.release()
                     }
                 }
             }
+        } finally {
+            unregisterAndFlushChapterErrorBatch(chapterDir, errorBatch)
         }
         if (translated > 0 || promptTokens > 0 || completionTokens > 0) {
             statsStore.record(
@@ -691,14 +700,15 @@ class PageTranslator(private val context: Context) {
         } else {
             emptySet()
         }
-        val errorPages = if (ERRORS_FILE in names) {
-            synchronized(errorsFileLock) {
-                readErrorLinesForUpdate(chapterDir)
-            }.map { line ->
-                line.removePrefix("$NIGHT_ERROR_PREFIX\t").substringBefore('\t')
+        val errorPages = synchronized(errorsFileLock) {
+            val persisted = if (ERRORS_FILE in names) {
+                readErrorLinesForUpdate(chapterDir).map { line ->
+                    line.removePrefix("$NIGHT_ERROR_PREFIX\t").substringBefore('\t')
+                }
+            } else {
+                emptyList()
             }
-        } else {
-            emptyList()
+            persisted + batchedErrorPagesLocked(chapterDir)
         }
         return CapturePageSlots(names + completed + errorPages, materials)
     }
@@ -774,10 +784,12 @@ class PageTranslator(private val context: Context) {
         var prepared: PreparedInput? = null
         var result: PageResult? = null
         var borrowedAnalysis: PageAnalysis? = null
+        var memoryLease: TranslationMemoryBudget.Lease? = null
         // Preparation and commit operate on local authorities; an inference exception is not
         // evidence of a storage failure or a particular transport problem.
         var exceptionCode = TranslationFailureCode.STORAGE
         try {
+            memoryLease = translationMemoryBudget.acquire(probeTranslationMemoryBytes(chapterDir, pageFile, name))
             val input = pageLock(pageFile).withPreparationLock(shouldStop, onStop = {
                 return PageAttempt(AttemptKind.STOPPED)
             }) {
@@ -825,12 +837,15 @@ class PageTranslator(private val context: Context) {
                     )
                 ) {
                     is PageDecode.TooLarge -> {
-                        val targetSha256 = if (kept ==
-                            null
-                        ) {
+                        val targetSha256 = if (kept == null) {
                             decoded.sha256
                         } else {
-                            PartialPageStore.sha256(readPageBytes(chapterDir, pageFile, allowDotFile = false))
+                            processingFileSha256(
+                                chapterDir,
+                                pageFile,
+                                allowDotFile = false,
+                                maxBytes = MAX_TRANSLATION_PAGE_BYTES,
+                            )
                         }
                         if (detachedOriginal != null && decoded.sha256 != targetSha256) return ambiguousSourceAttempt()
                         return completeUnchangedPageLocked(
@@ -847,21 +862,31 @@ class PageTranslator(private val context: Context) {
                     )
                     is PageDecode.Ok -> {
                         val targetSha256 = try {
-                            val displayBytes = if (kept == null) {
-                                null
+                            val targetSha = if (kept == null) {
+                                decoded.sha256
                             } else {
-                                readPageBytes(chapterDir, pageFile, allowDotFile = false)
+                                processingFileSha256(
+                                    chapterDir,
+                                    pageFile,
+                                    allowDotFile = false,
+                                    maxBytes = MAX_TRANSLATION_PAGE_BYTES,
+                                )
                             }
-                            val targetSha = displayBytes?.let { PartialPageStore.sha256(it) } ?: decoded.sha256
                             val detached = detachedOriginal
                             if (detached != null && decoded.sha256 != targetSha &&
                                 (
                                     detached.second ||
-                                        !encodeStoredPage(
+                                        !fileContentEquals(
                                             chapterDir,
                                             pageFile,
-                                            decoded.bitmap,
-                                        ).contentEquals(displayBytes!!)
+                                            allowDotFile = false,
+                                            expected = encodeStoredPage(
+                                                chapterDir,
+                                                pageFile,
+                                                decoded.bitmap,
+                                                maxBytes = MAX_TRANSLATION_OUTPUT_BYTES,
+                                            ),
+                                        )
                                     )
                             ) {
                                 decoded.bitmap.recycle()
@@ -1008,6 +1033,7 @@ class PageTranslator(private val context: Context) {
             result?.let(::recyclePageResult)
             borrowedAnalysis?.mask?.let { if (!it.isRecycled) it.recycle() }
             prepared?.decoded?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+            memoryLease?.close()
         }
     }
 
@@ -1035,14 +1061,14 @@ class PageTranslator(private val context: Context) {
         verifySourceToken(chapterDir, pageFile, name, expectedSourceToken)
         val latest = loadJournal(chapterDir, name)
         check(latest?.revision == journal?.revision) { "Stale unchanged-page classification" }
-        val currentSha256 = PartialPageStore.sha256(readPageBytes(chapterDir, pageFile, allowDotFile = false))
+        val currentSha256 = processingFileSha256(chapterDir, pageFile, allowDotFile = false)
         check(currentSha256 == expectedPageSha256) {
             "Page changed during classification"
         }
         preservedOriginal?.let {
             val matDir = existingMaterialsDir(chapterDir)
                 ?: throw java.io.IOException("Missing page materials directory")
-            check(PartialPageStore.sha256(readPageBytes(matDir, it, allowDotFile = true)) == sourceSha256) {
+            check(processingFileSha256(matDir, it, allowDotFile = true) == sourceSha256) {
                 "Preserved source changed during classification"
             }
         }
@@ -1143,204 +1169,255 @@ class PageTranslator(private val context: Context) {
         ) {
             return PageAttempt(AttemptKind.ALREADY_DONE, stats)
         }
-        val previousOutputBytes = if (preVerified && capturedPreviousOutputBytes != null) {
-            capturedPreviousOutputBytes
-        } else {
-            readPageBytes(chapterDir, pageFile, allowDotFile = false).also {
-                check(PartialPageStore.sha256(it) == input.expectedPageSha256) {
-                    "Page changed during translation"
-                }
-            }
-        }
         val materialDir = materialsSnapshot?.dir
             ?: materialsDir(chapterDir)
             ?: throw java.io.IOException("Cannot preserve page materials")
-        val knownSourceBytes = previousOutputBytes.takeIf { input.expectedPageSha256 == input.decoded.sha256 }
-        val saved = if (latest != null || input.keepExistingOriginal) {
-            (
-                input.preservedOriginal?.takeIf {
-                    LocalChapterStorage.isContainedFile(materialDir, it, allowDotFile = true)
+        val reuseOriginalForRollback = input.expectedPageSha256 == input.decoded.sha256
+        var rollbackSnapshot: RollbackSnapshot? = null
+        try {
+            if (preVerified && capturedPreviousOutputBytes != null) {
+                check(capturedPreviousOutputBytes.size <= MAX_TRANSLATION_PAGE_BYTES) {
+                    "Page output exceeds translation bound"
                 }
-                    ?: materialsSnapshot?.allFiles?.get(OriginalMaterial.exactName(name))
-                    ?: findChild(materialDir, OriginalMaterial.exactName(name))
-                )?.let { SavedOriginal(it, null) }
-        } else {
-            saveOriginalBytes(
-                chapterDir,
-                pageFile,
-                knownSourceBytes = knownSourceBytes,
-                existingMaterialsSnapshot = materialsSnapshot,
-            )
-        } ?: throw java.io.IOException("Cannot preserve exact original")
-        val originalBytes = readPageBytes(materialDir, saved.file, allowDotFile = true)
-        val originalMatches = if (knownSourceBytes != null) {
-            originalBytes.contentEquals(knownSourceBytes)
-        } else {
-            PartialPageStore.sha256(originalBytes) == input.decoded.sha256
-        }
-        check(originalMatches && originalBytes.size.toLong() == input.decoded.length) {
-            "Original changed during translation"
-        }
-        val journaled = partial || latest != null || (input.keepExistingOriginal && analysis?.progress != null)
-        var committedJournal: PartialPageStore.State? = null
-        var preEncodedMask: ByteArray? = null
-        val displaySha256: String
-        if (journaled) {
-            val resumableAnalysis = checkNotNull(analysis) { "Missing resumable OCR analysis" }
-            val progress = checkNotNull(resumableAnalysis.progress) { "Missing resumable OCR progress" }
-            progress.validateFor(input.decoded.bitmap.width, input.decoded.bitmap.height)
-            check(progress.hasPending == partial) { "OCR result completion disagrees with its progress" }
-            val rawMask = encodeRawMask(resumableAnalysis.mask)
-            preEncodedMask = rawMask
-            val descriptor = latest?.original ?: PartialPageStore.Original(
-                saved.file.name!!,
-                input.decoded.sha256,
-                input.decoded.length,
-                when {
-                    !input.keepExistingOriginal -> PartialPageStore.OriginalProvenance.EXACT_BYTES
-                    OriginalMaterial.extension(name).equals("webp", ignoreCase = true) ->
-                        PartialPageStore.OriginalProvenance.WEBP_COMPATIBLE_UNKNOWN
-                    saved.file.name.equals(OriginalMaterial.exactName(name), ignoreCase = true) ->
-                        PartialPageStore.OriginalProvenance.EXACT_BYTES
-                    else -> PartialPageStore.OriginalProvenance.LEGACY_REENCODED
-                },
-            )
-            // No rendered region: keep the verified source encoding, including JPEG metadata and pixels.
-            val encodedOutput = if ((skipped || !progress.hasTranslatedRegions()) &&
-                descriptor.canRestoreBytesTo(name)
+            } else if (reuseOriginalForRollback) {
+                check(
+                    processingFileSha256(
+                        chapterDir,
+                        pageFile,
+                        allowDotFile = false,
+                        maxBytes = MAX_TRANSLATION_PAGE_BYTES,
+                    ) == input.expectedPageSha256,
+                ) {
+                    "Page changed during translation"
+                }
+            } else {
+                rollbackSnapshot = captureRollbackSnapshot(
+                    chapterDir,
+                    pageFile,
+                    input.expectedPageSha256,
+                    MAX_TRANSLATION_PAGE_BYTES,
+                )
+            }
+            val knownSourceBytes = capturedPreviousOutputBytes?.takeIf { reuseOriginalForRollback }
+            val saved = if (latest != null || input.keepExistingOriginal) {
+                (
+                    input.preservedOriginal?.takeIf {
+                        LocalChapterStorage.isContainedFile(materialDir, it, allowDotFile = true)
+                    }
+                        ?: materialsSnapshot?.allFiles?.get(OriginalMaterial.exactName(name))
+                        ?: findChild(materialDir, OriginalMaterial.exactName(name))
+                    )?.let { SavedOriginal(it, null) }
+            } else {
+                saveOriginalBytes(
+                    chapterDir,
+                    pageFile,
+                    knownSourceBytes = knownSourceBytes,
+                    existingMaterialsSnapshot = materialsSnapshot,
+                )
+            } ?: throw java.io.IOException("Cannot preserve exact original")
+            check(
+                processingFileSha256(
+                    materialDir,
+                    saved.file,
+                    allowDotFile = true,
+                    expectedLength = input.decoded.length,
+                ) == input.decoded.sha256,
             ) {
-                originalBytes
-            } else {
-                encodeStoredPage(chapterDir, pageFile, output)
+                "Original changed during translation"
             }
-            val journalStore = PartialPageStore.forUniFile(
-                context,
-                chapterDir,
-                materialDir,
-                preloadedCaptureFiles = materialsSnapshot?.captureFiles,
-            )
-            committedJournal = journalStore.commit(
-                name,
-                descriptor,
-                output.width,
-                output.height,
-                OcrProgressCodec.encode(progress),
-                encodedOutput,
-                rawMask,
-                input.journal?.revision,
-                !partial,
-                initialBaseline = if (latest == null && input.expectedPageSha256 != input.decoded.sha256) {
-                    PartialPageStore.InitialBaseline(previousOutputBytes, input.expectedPageSha256)
-                } else {
-                    null
-                },
-                safeContextPayload = safeContextPayload,
-                reuseIdenticalPartial = true,
-                preloadedPartialNames = materialsSnapshot?.partialNames,
-                checkCancellation = { coroutineContext.ensureActive() },
-            )
-            displaySha256 = committedJournal.outputSha256
-        } else {
-            coroutineContext.ensureActive()
-            val encodedOutput = encodeStoredPage(chapterDir, pageFile, output)
-            writeBackOrRestore(
-                chapterDir,
-                pageFile,
-                saved,
-                previousOutputBytes,
-                encodedOutput,
-                preloadedCaptureFiles = materialsSnapshot?.captureFiles,
-            )
-            displaySha256 = PartialPageStore.sha256(encodedOutput)
-        }
-        invalidateNightPage(materialDir, name, preloadedMaterialNames = materialsSnapshot?.allNames)
-        val materialsWarning = if ((keepMaterials || journaled) && analysis != null) {
-            saveMaterials(
-                chapterDir,
-                name,
-                input.decoded.bitmap,
-                analysis,
-                method,
-                true,
-                preEncodedMask,
-                preloadedSnapshot = materialsSnapshot,
-            )
-        } else if (nightOnly && analysis != null) {
-            saveNightMaterials(
-                chapterDir,
-                pageFile,
-                name,
-                analysis,
-                output.width,
-                output.height,
-                preloadedSnapshot = materialsSnapshot,
-            )
-        } else {
-            null
-        }
-        // Pending journals override old manifest checkpoints. A final journal is independently
-        // durable, so a failed legacy manifest update must not hide an already committed image.
-        var warning = materialsWarning
-        if (!partial) {
+            val journaled = partial || latest != null || (input.keepExistingOriginal && analysis?.progress != null)
+            var committedJournal: PartialPageStore.State? = null
+            var preEncodedMask: ByteArray? = null
+            val displaySha256: String
             if (journaled) {
-                try {
-                    commitManifest(chapterDir, setOf(name))
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Error) {
-                    throw e
-                } catch (_: Exception) {
-                    warning = warning ?: "Completed journal saved; legacy completion manifest update failed"
+                val resumableAnalysis = checkNotNull(analysis) { "Missing resumable OCR analysis" }
+                val progress = checkNotNull(resumableAnalysis.progress) { "Missing resumable OCR progress" }
+                progress.validateFor(input.decoded.bitmap.width, input.decoded.bitmap.height)
+                check(progress.hasPending == partial) { "OCR result completion disagrees with its progress" }
+                val rawMask = encodeRawMask(resumableAnalysis.mask, maxBytes = MAX_TRANSLATION_PAGE_BYTES)
+                preEncodedMask = rawMask
+                val descriptor = latest?.original ?: PartialPageStore.Original(
+                    saved.file.name!!,
+                    input.decoded.sha256,
+                    input.decoded.length,
+                    when {
+                        !input.keepExistingOriginal -> PartialPageStore.OriginalProvenance.EXACT_BYTES
+                        OriginalMaterial.extension(name).equals("webp", ignoreCase = true) ->
+                            PartialPageStore.OriginalProvenance.WEBP_COMPATIBLE_UNKNOWN
+                        saved.file.name.equals(OriginalMaterial.exactName(name), ignoreCase = true) ->
+                            PartialPageStore.OriginalProvenance.EXACT_BYTES
+                        else -> PartialPageStore.OriginalProvenance.LEGACY_REENCODED
+                    },
+                )
+                // No rendered region: keep the verified source encoding, including JPEG metadata and pixels.
+                val encodedOutput = if ((skipped || !progress.hasTranslatedRegions()) &&
+                    descriptor.canRestoreBytesTo(name)
+                ) {
+                    knownSourceBytes ?: readVerifiedRollbackBytes(
+                        materialDir,
+                        saved.file,
+                        allowDotFile = true,
+                        expectedSha256 = input.decoded.sha256,
+                        maxBytes = MAX_TRANSLATION_PAGE_BYTES,
+                    )
+                } else {
+                    encodeStoredPage(
+                        chapterDir,
+                        pageFile,
+                        output,
+                        maxBytes = MAX_TRANSLATION_OUTPUT_BYTES,
+                    )
                 }
+                val journalStore = PartialPageStore.forUniFile(
+                    context,
+                    chapterDir,
+                    materialDir,
+                    preloadedCaptureFiles = materialsSnapshot?.captureFiles,
+                )
+                committedJournal = journalStore.commit(
+                    name,
+                    descriptor,
+                    output.width,
+                    output.height,
+                    OcrProgressCodec.encode(progress),
+                    encodedOutput,
+                    rawMask,
+                    input.journal?.revision,
+                    !partial,
+                    initialBaseline = if (latest == null && !reuseOriginalForRollback) {
+                        val baselineBytes = capturedPreviousOutputBytes
+                            ?: checkNotNull(rollbackSnapshot).readVerified(input.expectedPageSha256)
+                        PartialPageStore.InitialBaseline(baselineBytes, input.expectedPageSha256)
+                    } else {
+                        null
+                    },
+                    safeContextPayload = safeContextPayload,
+                    reuseIdenticalPartial = true,
+                    preloadedPartialNames = materialsSnapshot?.partialNames,
+                    checkCancellation = { coroutineContext.ensureActive() },
+                )
+                displaySha256 = committedJournal.outputSha256
             } else {
-                commitManifest(chapterDir, setOf(name))
+                coroutineContext.ensureActive()
+                val encodedOutput = encodeStoredPage(
+                    chapterDir,
+                    pageFile,
+                    output,
+                    maxBytes = MAX_TRANSLATION_OUTPUT_BYTES,
+                )
+                writeBackOrRestore(
+                    chapter = chapterDir,
+                    page = pageFile,
+                    saved = saved,
+                    restorePreviousBytes = {
+                        when {
+                            capturedPreviousOutputBytes != null -> capturedPreviousOutputBytes
+                            reuseOriginalForRollback -> readVerifiedRollbackBytes(
+                                materialDir,
+                                saved.file,
+                                allowDotFile = true,
+                                expectedSha256 = input.decoded.sha256,
+                                maxBytes = MAX_TRANSLATION_PAGE_BYTES,
+                            )
+                            else -> checkNotNull(rollbackSnapshot).readVerified(input.expectedPageSha256)
+                        }
+                    },
+                    encoded = encodedOutput,
+                    preloadedCaptureFiles = materialsSnapshot?.captureFiles,
+                )
+                displaySha256 = PartialPageStore.sha256(encodedOutput)
             }
-        }
-        val inflightName = OriginalMaterial.inflightName(name)
-        val inflightFile = saved.marker
-            ?: if (materialsSnapshot == null || inflightName in materialsSnapshot!!.allNames) {
-                materialDir.findFile(inflightName)
+            invalidateNightPage(materialDir, name, preloadedMaterialNames = materialsSnapshot?.allNames)
+            val materialsWarning = if ((keepMaterials || journaled) && analysis != null) {
+                saveMaterials(
+                    chapterDir,
+                    name,
+                    input.decoded.bitmap,
+                    analysis,
+                    method,
+                    true,
+                    preEncodedMask,
+                    preloadedSnapshot = materialsSnapshot,
+                )
+            } else if (nightOnly && analysis != null) {
+                saveNightMaterials(
+                    chapterDir,
+                    pageFile,
+                    name,
+                    analysis,
+                    output.width,
+                    output.height,
+                    preloadedSnapshot = materialsSnapshot,
+                )
             } else {
                 null
             }
-        deleteFileOnly(
-            materialDir,
-            inflightFile,
-            inflightName,
-        )
-        val error = if (partial) {
-            "OCR_PENDING: ${analysis!!.progress!!.pendingRegionIds.size} region(s) need recognition; " +
-                "retry uses preserved original"
-        } else {
-            null
+            // Pending journals override old manifest checkpoints. A final journal is independently
+            // durable, so a failed legacy manifest update must not hide an already committed image.
+            var warning = materialsWarning
+            if (!partial) {
+                if (journaled) {
+                    try {
+                        commitManifest(chapterDir, setOf(name))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Error) {
+                        throw e
+                    } catch (_: Exception) {
+                        warning = warning ?: "Completed journal saved; legacy completion manifest update failed"
+                    }
+                } else {
+                    commitManifest(chapterDir, setOf(name))
+                }
+            }
+            val inflightName = OriginalMaterial.inflightName(name)
+            val inflightFile = saved.marker
+                ?: if (materialsSnapshot == null || inflightName in materialsSnapshot!!.allNames) {
+                    materialDir.findFile(inflightName)
+                } else {
+                    null
+                }
+            deleteFileOnly(
+                materialDir,
+                inflightFile,
+                inflightName,
+            )
+            val error = if (partial) {
+                "OCR_PENDING: ${analysis!!.progress!!.pendingRegionIds.size} region(s) need recognition; " +
+                    "retry uses preserved original"
+            } else {
+                null
+            }
+            if (partial) {
+                recordSinglePageError(chapterDir, name, error!!)
+            } else {
+                clearCompletedPageErrorLocked(chapterDir, name)
+            }
+            val processing = PageProcessingOutcome.fromProgress(analysis?.progress, stats.lines, skipped)
+            saveProcessingSummaryLocked(
+                chapterDir,
+                name,
+                input.decoded.sha256,
+                displaySha256,
+                input.sourceToken,
+                committedJournal?.revision,
+                safeContextPayload,
+                processing,
+                knownMaterialDir = materialDir,
+                knownExistingMaterialNames = materialsSnapshot?.allNames,
+            )
+            return PageAttempt(
+                if (partial) AttemptKind.PARTIAL else AttemptKind.TRANSLATED,
+                stats,
+                error,
+                warning,
+                displayChanged = displaySha256 != input.expectedPageSha256,
+                skipReason = processing.reason.takeIf { skipped },
+                committed = true,
+            )
+        } finally {
+            rollbackSnapshot?.close()
         }
-        if (partial) {
-            recordSinglePageError(chapterDir, name, error!!)
-        } else {
-            clearCompletedPageErrorLocked(chapterDir, name)
-        }
-        val processing = PageProcessingOutcome.fromProgress(analysis?.progress, stats.lines, skipped)
-        saveProcessingSummaryLocked(
-            chapterDir,
-            name,
-            input.decoded.sha256,
-            displaySha256,
-            input.sourceToken,
-            committedJournal?.revision,
-            safeContextPayload,
-            processing,
-            knownMaterialDir = materialDir,
-            knownExistingMaterialNames = materialsSnapshot?.allNames,
-        )
-        return PageAttempt(
-            if (partial) AttemptKind.PARTIAL else AttemptKind.TRANSLATED,
-            stats,
-            error,
-            warning,
-            displayChanged = displaySha256 != input.expectedPageSha256,
-            skipReason = processing.reason.takeIf { skipped },
-            committed = true,
-        )
     }
 
     /** Optional observations never authorize completion or turn a committed page into a failure. */
@@ -1530,26 +1607,50 @@ class PageTranslator(private val context: Context) {
     }
 
     /** A Reader status query needs a bounded digest, never another full-page byte array or bitmap. */
-    private suspend fun processingFileSha256(parent: UniFile, file: UniFile, allowDotFile: Boolean): String {
-        val input = openInput(parent, file, allowDotFile)
-            ?: throw java.io.IOException("Cannot verify processing summary image")
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
+    private suspend fun processingFileSha256(
+        parent: UniFile,
+        file: UniFile,
+        allowDotFile: Boolean,
+        expectedLength: Long? = null,
+        maxBytes: Int = MAX_PAGE_BYTES,
+    ): String {
         val operationContext = kotlinx.coroutines.currentCoroutineContext()
+        val (sha256, length) = streamPageDigest(
+            parent = parent,
+            file = file,
+            allowDotFile = allowDotFile,
+            maxBytes = maxBytes,
+            checkActive = { operationContext.ensureActive() },
+        )
+        check(expectedLength == null || length == expectedLength) { "Page material length changed" }
+        return sha256
+    }
+
+    private fun streamPageDigest(
+        parent: UniFile,
+        file: UniFile,
+        allowDotFile: Boolean,
+        maxBytes: Int = MAX_PAGE_BYTES,
+        checkActive: () -> Unit = {},
+    ): Pair<String, Long> {
+        val input = openInput(parent, file, allowDotFile)
+            ?: throw java.io.IOException("Cannot verify page material")
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
         var length = 0L
         input.use { stream ->
-            check(file.length() <= MAX_PAGE_BYTES) { "Invalid processing summary image" }
+            check(file.length() <= maxBytes) { "Page material exceeds storage bound ($maxBytes bytes)" }
             val buffer = ByteArray(8192)
             while (true) {
-                operationContext.ensureActive()
+                checkActive()
                 val count = stream.read(buffer)
                 if (count < 0) break
                 length += count
-                check(length <= MAX_PAGE_BYTES) { "Processing summary image exceeds storage bound" }
+                check(length <= maxBytes) { "Page material exceeds storage bound ($maxBytes bytes)" }
                 digest.update(buffer, 0, count)
             }
         }
-        check(length > 0) { "Empty processing summary image" }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        check(length > 0) { "Empty page material" }
+        return digest.digest().joinToString("") { "%02x".format(it) } to length
     }
 
     private fun recyclePageResult(result: PageResult) {
@@ -1659,32 +1760,42 @@ class PageTranslator(private val context: Context) {
                 } else {
                     pageFile
                 }
-                val bytes: ByteArray
-                val displayBytes: ByteArray
                 val sourceSha: String
+                val sourceLen: Long
                 val displaySha: String
                 if (keep) {
-                    bytes = readPageBytes(checkNotNull(existingMaterials), source, allowDotFile = true)
-                    displayBytes = readPageBytes(chapterDir, pageFile, allowDotFile = false)
+                    val matDir = checkNotNull(existingMaterials)
+                    if (isReaderOnlyImageFile(matDir, source, allowDotFile = true)) return@withLock null
+                    val (sha, len) = streamPageDigest(matDir, source, allowDotFile = true, MAX_TRANSLATION_PAGE_BYTES)
+                    sourceSha = sha
+                    sourceLen = len
+                    val (dispSha, _) = streamPageDigest(
+                        chapterDir,
+                        pageFile,
+                        allowDotFile = false,
+                        MAX_TRANSLATION_PAGE_BYTES,
+                    )
                     // Compatibility callers can retry a recovered exact source, but cannot
                     // silently replace an unrelated original after completion records disappeared.
-                    if (detached != null && !bytes.contentEquals(displayBytes)) return@withLock null
-                    sourceSha = PartialPageStore.sha256(bytes)
-                    displaySha = if (bytes.contentEquals(displayBytes)) {
-                        sourceSha
-                    } else {
-                        PartialPageStore.sha256(displayBytes)
-                    }
+                    if (detached != null && sourceSha != dispSha) return@withLock null
+                    displaySha = dispSha
                 } else {
                     // source === pageFile: read and hash once under continuous pageLock.
-                    bytes = readPageBytes(chapterDir, pageFile, allowDotFile = false)
-                    displayBytes = bytes
-                    sourceSha = PartialPageStore.sha256(bytes)
-                    displaySha = sourceSha
+                    if (isReaderOnlyImageFile(chapterDir, pageFile, allowDotFile = false)) return@withLock null
+                    val (sha, len) = streamPageDigest(
+                        chapterDir,
+                        pageFile,
+                        allowDotFile = false,
+                        MAX_TRANSLATION_PAGE_BYTES,
+                    )
+                    sourceSha = sha
+                    sourceLen = len
+                    displaySha = sha
                 }
-                if (isReaderOnlyImage(bytes) || !isReadableOriginal { bytes.inputStream() }) return@withLock null
+                val sourceDir = if (keep) checkNotNull(existingMaterials) else chapterDir
+                if (!isReadableOriginal { openInput(sourceDir, source) }) return@withLock null
                 val input = PreparedInput(
-                    PageDecode.Ok(original, sourceSha, bytes.size.toLong()),
+                    PageDecode.Ok(original, sourceSha, sourceLen),
                     journal,
                     displaySha,
                     keep,
@@ -1705,7 +1816,6 @@ class PageTranslator(private val context: Context) {
                     keepMaterials = true,
                     nightOnly = false,
                     preVerified = true,
-                    capturedPreviousOutputBytes = displayBytes,
                     preloadedMaterials = materialsSnapshot,
                 )
             } ?: return false
@@ -2271,6 +2381,9 @@ class PageTranslator(private val context: Context) {
         val writable = ArrayList<T>()
         val readerOnly = ArrayList<T>()
         for (file in files) {
+            if (writable.size + readerOnly.size >= MAX_CHAPTER_PAGES) {
+                throw IOException("Chapter page limit exceeded ($MAX_CHAPTER_PAGES)")
+            }
             val name = nameOf(file)
             if (!LocalSourcePath.isValidSegment(name, allowDotFile = false)) continue
             val canTranslate = if (isReaderPageImageName(name)) {
@@ -2380,6 +2493,7 @@ class PageTranslator(private val context: Context) {
         newMethod: String,
         onProgress: (done: Int, total: Int) -> Unit,
         shouldStop: () -> Boolean,
+        readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
         onFailure: (TranslationFailureCode) -> Unit,
     ): Int {
         if (shouldStop()) return 0
@@ -2416,7 +2530,17 @@ class PageTranslator(private val context: Context) {
             var processed = 0
             for (img in workList) {
                 if (shouldStop()) break
-                if (reRenderOnePage(chapterDir, matDir, img, newMethod, inpainter, renderCfg, shouldStop)) {
+                if (reRenderOnePage(
+                        chapterDir,
+                        matDir,
+                        img,
+                        newMethod,
+                        inpainter,
+                        renderCfg,
+                        readingDirection,
+                        shouldStop,
+                    )
+                ) {
                     processed++
                     onProgress(processed, workList.size)
                 }
@@ -2445,12 +2569,31 @@ class PageTranslator(private val context: Context) {
         pageFileName: String,
         newMethod: String,
         onSetupFailure: (TranslationFailureCode) -> Unit = {},
-    ): Boolean = TranslationBusy.track { reRenderPageImpl(chapterDir, pageFileName, newMethod, onSetupFailure) }
+    ): Boolean = TranslationBusy.track {
+        reRenderPageImpl(
+            chapterDir,
+            pageFileName,
+            newMethod,
+            AidokuReadingDirection.RIGHT_TO_LEFT,
+            onSetupFailure,
+        )
+    }
+
+    internal suspend fun reRenderPage(
+        chapterDir: UniFile,
+        pageFileName: String,
+        newMethod: String,
+        readingDirection: AidokuReadingDirection,
+        onSetupFailure: (TranslationFailureCode) -> Unit = {},
+    ): Boolean = TranslationBusy.track {
+        reRenderPageImpl(chapterDir, pageFileName, newMethod, readingDirection, onSetupFailure)
+    }
 
     private suspend fun reRenderPageImpl(
         chapterDir: UniFile,
         pageFileName: String,
         newMethod: String,
+        readingDirection: AidokuReadingDirection,
         onSetupFailure: (TranslationFailureCode) -> Unit,
     ): Boolean {
         if (!LocalChapterStorage.isValidDirectory(chapterDir)) return false
@@ -2464,7 +2607,7 @@ class PageTranslator(private val context: Context) {
         // 原圖：用素材的原圖還原該頁，不需 lama / 排版 → 早於 lama 載入處理（避免為還原白載 ~100MB）。
         if (newMethod == ORIGINAL_METHOD) {
             val matDir = findMaterialsDir(chapterDir) ?: return false
-            return reRenderOnePage(chapterDir, matDir, img, newMethod, null, null)
+            return reRenderOnePage(chapterDir, matDir, img, newMethod, null, null, readingDirection)
         }
         // 沒有重繪素材（沒存素材、只存夜讀素材的頁）→ 載去字模型之前就回 false，別為一定失敗的重繪白載 ~100MB。
         if (!hasPageMaterials(chapterDir, pageFileName)) return false
@@ -2475,7 +2618,7 @@ class PageTranslator(private val context: Context) {
         val matDir = findMaterialsDir(chapterDir) ?: return false
 
         return reRenderInpainter(inpainterCfg, onSetupFailure)?.use { inpainter ->
-            reRenderOnePage(chapterDir, matDir, img, newMethod, inpainter, renderCfg)
+            reRenderOnePage(chapterDir, matDir, img, newMethod, inpainter, renderCfg, readingDirection)
         } ?: false
     }
 
@@ -3908,15 +4051,17 @@ class PageTranslator(private val context: Context) {
         newMethod: String,
         inpainter: Inpainter?,
         renderCfg: RenderConfig?,
+        readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
         shouldStop: () -> Boolean = { false },
     ): Boolean {
         val name = img.name ?: return false
         return pageLock(img).withPreparationLock(shouldStop, onStop = { return false }) {
             recoverCapturedSourceLocked(chapterDir, img, name)
             if (shouldStop()) return false
-            reRenderOnePageLocked(chapterDir, matDir, img, name, newMethod, inpainter, renderCfg).also { changed ->
-                if (changed) processingSummaryStore(chapterDir, matDir).invalidateBestEffort(name)
-            }
+            reRenderOnePageLocked(chapterDir, matDir, img, name, newMethod, inpainter, renderCfg, readingDirection)
+                .also { changed ->
+                    if (changed) processingSummaryStore(chapterDir, matDir).invalidateBestEffort(name)
+                }
         }
     }
 
@@ -3929,6 +4074,7 @@ class PageTranslator(private val context: Context) {
         newMethod: String,
         inpainter: Inpainter?,
         renderCfg: RenderConfig?,
+        readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
     ): Boolean {
         val base = name.substringBeforeLast('.')
         val ownedBitmaps = mutableListOf<Bitmap>()
@@ -3936,7 +4082,16 @@ class PageTranslator(private val context: Context) {
             LocalChapterStorage.requireContainedFile(chapterDir, img, name)
             LocalChapterStorage.requireContainedDirectory(chapterDir, matDir, MATERIALS_DIR)
             loadJournal(chapterDir, name)?.let { journal ->
-                return reRenderJournalPage(chapterDir, matDir, img, journal, newMethod, inpainter, renderCfg)
+                return reRenderJournalPage(
+                    chapterDir,
+                    matDir,
+                    img,
+                    journal,
+                    newMethod,
+                    inpainter,
+                    renderCfg,
+                    readingDirection,
+                )
             }
             val materials = decodeMaterials(matDir, base)
             if (materials == null && newMethod == ORIGINAL_METHOD) {
@@ -4007,12 +4162,13 @@ class PageTranslator(private val context: Context) {
             val regions = regionsFromMaterials(materials)
             val cleaned = inpainter!!.inpaint(original, regions, mask) // 引擎內部 copy 輸入，不會 mutate original/mask
             ownedBitmaps.add(cleaned)
-            val finalPage = Renderer.render(
-                cleaned,
-                regions,
-                renderCfg!!,
-                null,
-                targetLangName = translationPreferences.targetLangName.get(),
+            val finalPage = AidokuRenderer.renderFromRegions(
+                cleaned = cleaned,
+                original = original,
+                regions = regions,
+                renderConfig = renderCfg!!,
+                typeface = null,
+                readingDirection = readingDirection,
             ) // 引擎內部 copy cleaned
             ownedBitmaps.add(finalPage)
 
@@ -4091,6 +4247,7 @@ class PageTranslator(private val context: Context) {
         method: String,
         inpainter: Inpainter?,
         renderConfig: RenderConfig?,
+        readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
     ): Boolean {
         val owned = mutableListOf<Bitmap>()
         try {
@@ -4115,12 +4272,13 @@ class PageTranslator(private val context: Context) {
                     val regions = progress.toTextRegions()
                     val cleaned = checkNotNull(inpainter).inpaint(original, regions, mask)
                     owned += cleaned
-                    val rendered = Renderer.render(
-                        cleaned,
-                        regions,
-                        checkNotNull(renderConfig),
-                        null,
-                        targetLangName = translationPreferences.targetLangName.get(),
+                    val rendered = AidokuRenderer.renderFromRegions(
+                        cleaned = cleaned,
+                        original = original,
+                        regions = regions,
+                        renderConfig = checkNotNull(renderConfig),
+                        typeface = null,
+                        readingDirection = readingDirection,
                     )
                     owned += rendered
                     encodeStoredPage(chapterDir, image, rendered)
@@ -4283,7 +4441,14 @@ class PageTranslator(private val context: Context) {
         var write: NightMaterialWrite? = null
         try {
             write = beginNightMaterialWrite(chapterDir, matDir, page)
-            val updated = materials.copy(method = newMethod)
+            val updated = materials.copy(
+                method = newMethod,
+                renderVersion = if (newMethod == ORIGINAL_METHOD) {
+                    materials.renderVersion
+                } else {
+                    AidokuRenderer.RENDER_VERSION
+                },
+            )
             check(
                 overwriteBytes(
                     matDir,
@@ -4620,7 +4785,7 @@ class PageTranslator(private val context: Context) {
      * （頁檔可能已被截斷或只寫了一半，呼叫端手上有原檔就寫回去）。一頁編碼後只有幾 MB。
      * PNG：不透明的圖先標成沒有 alpha，寫成 RGB 而不是 RGBA（引擎輸出的 bitmap 都帶 alpha 通道，檔案會白白大一截）。
      */
-    private fun encodePage(name: String?, bmp: Bitmap): ByteArray {
+    private fun encodePage(name: String?, bmp: Bitmap, maxBytes: Int = MAX_PAGE_BYTES): ByteArray {
         val format = WriteBackFormat.forFileName(name)
         // 編碼器遇到超過格式上限的尺寸會直接失敗：先擋（反正下面也是先編碼才開頁檔，這裡只是讓原因清楚）。
         if (!format.fits(bmp.width, bmp.height)) {
@@ -4656,14 +4821,16 @@ class PageTranslator(private val context: Context) {
             } else {
                 bmp
             }
-            val encoded = java.io.ByteArrayOutputStream(1 shl 20)
+            val encoded = BoundedByteArrayOutputStream(
+                maxBytes,
+                "Encoded page exceeds storage bound",
+                initialCapacity = 64 * 1024,
+            )
             // Encode before opening/truncating the visible page, as with the opaque path.
             if (!image.compress(fmt, WriteBackFormat.QUALITY, encoded)) {
                 throw java.io.IOException("頁檔編碼失敗 $name")
             }
-            return encoded.toByteArray().also {
-                check(it.size <= MAX_PAGE_BYTES) { "Encoded page exceeds storage bound" }
-            }
+            return encoded.toTrimmedByteArray()
         } finally {
             jpegPaper?.recycle()
         }
@@ -4704,16 +4871,21 @@ class PageTranslator(private val context: Context) {
         }
     }
 
-    private fun encodeStoredPage(chapter: UniFile, page: UniFile, bitmap: Bitmap): ByteArray {
+    private fun encodeStoredPage(
+        chapter: UniFile,
+        page: UniFile,
+        bitmap: Bitmap,
+        maxBytes: Int = MAX_PAGE_BYTES,
+    ): ByteArray {
         val name = checkNotNull(page.name)
-        if (isReaderPageImageName(name)) return encodePage(name, bitmap)
+        if (isReaderPageImageName(name)) return encodePage(name, bitmap, maxBytes)
         // The exact original remains authoritative after a render or interrupted display write.
         val materials = existingMaterialsDir(chapter)
         val original = materials?.let { findChild(it, OriginalMaterial.exactName(name)) }
         val input = if (original == null) openInput(chapter, page, dotFile = false) else openInput(materials, original)
         val type = input?.use(ImageUtil::readImageType)?.takeIf { it.extension in IMAGE_EXT }
             ?: throw IOException("Cannot identify a supported page format")
-        return encodePage("$name.${type.extension}", bitmap)
+        return encodePage("$name.${type.extension}", bitmap, maxBytes)
     }
 
     private fun writeBack(chapter: UniFile, file: UniFile, bmp: Bitmap) = writeBackBytes(
@@ -4744,13 +4916,36 @@ class PageTranslator(private val context: Context) {
                 ?: throw java.io.IOException("Cannot open page for replacement")
             os.use { it.write(encoded) }
             check(file.length() == encoded.size.toLong()) { "Page replacement length mismatch" }
-            check(readPageBytes(chapter, file, allowDotFile = false).contentEquals(encoded)) {
+            check(fileContentEquals(chapter, file, allowDotFile = false, expected = encoded)) {
                 "Page replacement readback mismatch"
             }
             mutation.committed()
         } catch (t: Throwable) {
             if (t is CancellationException || t is Error) throw t
             throw PageWriteInterrupted("頁檔寫到一半失敗 $pageName", t)
+        }
+    }
+
+    private fun fileContentEquals(
+        parent: UniFile,
+        file: UniFile,
+        allowDotFile: Boolean,
+        expected: ByteArray,
+    ): Boolean {
+        val input = openInput(parent, file, allowDotFile) ?: return false
+        return input.use { stream ->
+            val buffer = ByteArray(8192)
+            var offset = 0
+            while (true) {
+                val count = stream.read(buffer)
+                if (count < 0) break
+                if (offset + count > expected.size) return false
+                for (i in 0 until count) {
+                    if (buffer[i] != expected[offset + i]) return false
+                }
+                offset += count
+            }
+            offset == expected.size
         }
     }
 
@@ -4793,6 +4988,24 @@ class PageTranslator(private val context: Context) {
         encoded: ByteArray,
         preloadedCaptureFiles: Map<String, UniFile>? = null,
         afterWrite: () -> Unit = {},
+    ) = writeBackOrRestore(
+        chapter = chapter,
+        page = page,
+        saved = saved,
+        restorePreviousBytes = { previousOutputBytes },
+        encoded = encoded,
+        preloadedCaptureFiles = preloadedCaptureFiles,
+        afterWrite = afterWrite,
+    )
+
+    private fun writeBackOrRestore(
+        chapter: UniFile,
+        page: UniFile,
+        saved: SavedOriginal?,
+        restorePreviousBytes: () -> ByteArray,
+        encoded: ByteArray,
+        preloadedCaptureFiles: Map<String, UniFile>? = null,
+        afterWrite: () -> Unit = {},
     ) {
         checkNotNull(saved) {
             "Cannot preserve the original page. Translation was not saved; check storage access and free space."
@@ -4803,7 +5016,7 @@ class PageTranslator(private val context: Context) {
         } catch (t: Throwable) {
             if (t is VirtualMachineError) throw t
             val restored = try {
-                writeBackBytes(chapter, page, previousOutputBytes, preloadedCaptureFiles)
+                writeBackBytes(chapter, page, restorePreviousBytes(), preloadedCaptureFiles)
                 true
             } catch (rollback: Throwable) {
                 if (rollback is VirtualMachineError) {
@@ -4847,8 +5060,34 @@ class PageTranslator(private val context: Context) {
         allowDotFile: Boolean,
         forTranslation: Boolean = false,
     ): PageDecode {
+        val maxBytes = if (forTranslation) MAX_TRANSLATION_PAGE_BYTES else MAX_PAGE_BYTES
+        // Reject unreadable or oversized headers before allocating the encoded page buffer.
+        try {
+            if (forTranslation) {
+                val type = openInput(parent, f, allowDotFile)?.use(ImageUtil::readImageType)
+                if (type != null && type.extension !in IMAGE_EXT) {
+                    return PageDecode.Unreadable(
+                        "Unsupported translation image format",
+                        TranslationFailureCode.UNSUPPORTED_PAGE_FORMAT,
+                    )
+                }
+            }
+            val header = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            val stream = openInput(parent, f, allowDotFile) ?: return PageDecode.Unreadable("Cannot open page header")
+            stream.use { BitmapFactory.decodeStream(it, null, header) }
+            when (val verdict = PageSizeCap.check(header.outWidth, header.outHeight)) {
+                PageSizeCap.Verdict.Unreadable -> return PageDecode.Unreadable("Cannot decode original page header")
+                is PageSizeCap.Verdict.TooLarge -> {
+                    val (sha256, length) = streamPageDigest(parent, f, allowDotFile, maxBytes)
+                    return PageDecode.TooLarge(verdict.width, verdict.height, sha256, length)
+                }
+                PageSizeCap.Verdict.Ok -> Unit
+            }
+        } catch (failure: Exception) {
+            return PageDecode.Unreadable("Cannot read page header: ${failure.javaClass.simpleName}: ${failure.message}")
+        }
         val bytes = try {
-            readPageBytes(parent, f, allowDotFile)
+            readPageBytes(parent, f, allowDotFile, maxBytes)
         } catch (failure: Exception) {
             return PageDecode.Unreadable(
                 "Cannot read bounded page: ${failure.javaClass.simpleName}: ${failure.message}",
@@ -4884,26 +5123,252 @@ class PageTranslator(private val context: Context) {
     private fun isReaderOnlyImage(bytes: ByteArray): Boolean =
         ImageUtil.findImageType(bytes.inputStream())?.let { it.extension !in IMAGE_EXT } == true
 
-    private fun readPageBytes(parent: UniFile, file: UniFile, allowDotFile: Boolean): ByteArray {
-        val input = openInput(parent, file, allowDotFile) ?: throw java.io.IOException("Cannot read page material")
-        return input.use { stream ->
-            check(file.length() <= MAX_PAGE_BYTES) { "Page material exceeds storage bound" }
-            val output = java.io.ByteArrayOutputStream()
-            val buffer = ByteArray(8192)
-            while (true) {
-                val count = stream.read(buffer)
-                if (count < 0) break
-                check(output.size().toLong() + count <= MAX_PAGE_BYTES) { "Page material exceeds storage bound" }
-                output.write(buffer, 0, count)
-            }
-            output.toByteArray().also { check(it.isNotEmpty()) { "Empty page material" } }
+    private fun isReaderOnlyImageFile(parent: UniFile, file: UniFile, allowDotFile: Boolean): Boolean =
+        openInput(parent, file, allowDotFile)?.use(ImageUtil::readImageType)?.let { it.extension !in IMAGE_EXT } == true
+
+    private fun probeTranslationMemoryBytes(chapterDir: UniFile, pageFile: UniFile, name: String): Long {
+        val matDir = runCatchingNonFatal { existingMaterialsDir(chapterDir) }
+        val original = matDir?.let { runCatchingNonFatal { findOriginalMaterial(it, name)?.first } }
+        val parent = if (original != null) checkNotNull(matDir) else chapterDir
+        val file = original ?: pageFile
+        val allowDot = original != null
+        return try {
+            val fileBytes = file.length().coerceIn(0L, MAX_TRANSLATION_PAGE_BYTES.toLong())
+            val header = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            openInput(parent, file, allowDot)?.use { BitmapFactory.decodeStream(it, null, header) }
+            estimatePageTranslationBytes(header.outWidth, header.outHeight, fileBytes)
+        } catch (_: Exception) {
+            MIN_TRANSLATION_MEMORY_ESTIMATE_BYTES
         }
     }
 
-    private fun encodeRawMask(mask: Bitmap): ByteArray =
-        BinaryMaskPngEncoder.encode(mask).also {
-            check(it.size <= MAX_PAGE_BYTES) { "OCR mask exceeds storage bound" }
+    private fun readVerifiedRollbackBytes(
+        parent: UniFile,
+        file: UniFile,
+        allowDotFile: Boolean,
+        expectedSha256: String,
+        maxBytes: Int,
+    ): ByteArray = readPageBytes(parent, file, allowDotFile, maxBytes).also {
+        check(PartialPageStore.sha256(it) == expectedSha256) { "Rollback snapshot digest mismatch" }
+    }
+
+    private fun captureRollbackSnapshot(
+        chapterDir: UniFile,
+        pageFile: UniFile,
+        expectedSha256: String,
+        maxBytes: Int,
+    ): RollbackSnapshot {
+        val input = openInput(chapterDir, pageFile, dotFile = false)
+            ?: throw java.io.IOException("Cannot read rollback snapshot")
+        val cacheRoot = runCatchingNonFatal { context.cacheDir }?.takeIf { it.isDirectory || it.mkdirs() }
+        val tempFile = cacheRoot?.let { dir ->
+            runCatchingNonFatal { java.io.File.createTempFile("yakuyomi_rollback_", ".tmp", dir) }
         }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        try {
+            if (tempFile != null) {
+                var total = 0L
+                input.use { stream ->
+                    check(pageFile.length() <= maxBytes) { "Page material exceeds storage bound ($maxBytes bytes)" }
+                    tempFile.outputStream().use { output ->
+                        val buffer = ByteArray(8192)
+                        while (true) {
+                            val count = stream.read(buffer)
+                            if (count < 0) break
+                            total += count
+                            check(total <= maxBytes) { "Page material exceeds storage bound ($maxBytes bytes)" }
+                            digest.update(buffer, 0, count)
+                            output.write(buffer, 0, count)
+                        }
+                    }
+                }
+                check(total > 0L) { "Empty page material" }
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                check(actual == expectedSha256) { "Page changed during translation" }
+                return RollbackSnapshot(tempFile = tempFile, memoryBytes = null, maxBytes = maxBytes)
+            }
+            val memoryBytes = input.use { stream ->
+                readBoundedStream(stream, pageFile.length(), maxBytes)
+            }
+            check(PartialPageStore.sha256(memoryBytes) == expectedSha256) { "Page changed during translation" }
+            return RollbackSnapshot(tempFile = null, memoryBytes = memoryBytes, maxBytes = maxBytes)
+        } catch (t: Throwable) {
+            tempFile?.delete()
+            throw t
+        }
+    }
+
+    private fun readPageBytes(
+        parent: UniFile,
+        file: UniFile,
+        allowDotFile: Boolean,
+        maxBytes: Int = MAX_PAGE_BYTES,
+    ): ByteArray {
+        val input = openInput(parent, file, allowDotFile) ?: throw java.io.IOException("Cannot read page material")
+        return input.use { stream ->
+            readBoundedStream(stream, file.length(), maxBytes)
+        }
+    }
+
+    private fun readBoundedStream(
+        stream: java.io.InputStream,
+        declaredLength: Long,
+        maxBytes: Int,
+    ): ByteArray {
+        check(declaredLength <= maxBytes) { "Page material exceeds storage bound ($maxBytes bytes)" }
+        if (declaredLength in 1..maxBytes) {
+            val expected = declaredLength.toInt()
+            val exact = ByteArray(expected)
+            var offset = 0
+            while (offset < expected) {
+                val count = stream.read(exact, offset, expected - offset)
+                if (count < 0) break
+                offset += count
+            }
+            if (offset == expected) {
+                val extra = stream.read()
+                if (extra < 0) return exact
+                // File grew past declared length; continue into bounded output stream without doubling full array twice.
+                val output = BoundedByteArrayOutputStream(
+                    maxBytes,
+                    "Page material exceeds storage bound ($maxBytes bytes)",
+                    initialCapacity = minOf(maxBytes, expected + 8192),
+                )
+                output.write(exact, 0, offset)
+                output.write(extra)
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val count = stream.read(buffer)
+                    if (count < 0) break
+                    output.write(buffer, 0, count)
+                }
+                return output.toTrimmedByteArray()
+            }
+            check(offset > 0) { "Empty page material" }
+            return exact.copyOf(offset)
+        }
+        val output = BoundedByteArrayOutputStream(
+            maxBytes,
+            "Page material exceeds storage bound ($maxBytes bytes)",
+            initialCapacity = 8192,
+        )
+        val buffer = ByteArray(8192)
+        while (true) {
+            val count = stream.read(buffer)
+            if (count < 0) break
+            output.write(buffer, 0, count)
+        }
+        return output.toTrimmedByteArray().also { check(it.isNotEmpty()) { "Empty page material" } }
+    }
+
+    private fun encodeRawMask(mask: Bitmap, maxBytes: Int = MAX_PAGE_BYTES): ByteArray =
+        BinaryMaskPngEncoder.encode(mask).also {
+            check(it.size <= maxBytes) { "OCR mask exceeds storage bound" }
+        }
+
+    private fun registerChapterErrorBatch(chapterDir: UniFile): ChapterErrorBatch =
+        ChapterErrorBatch(chapterDir.uri.toString()).also { batch ->
+            synchronized(errorsFileLock) {
+                activeChapterErrorBatches += batch
+            }
+        }
+
+    private fun recordBatchedPageError(
+        batch: ChapterErrorBatch,
+        pageName: String,
+        reason: String,
+        diagnosticCode: TranslationFailureCode? = null,
+    ) {
+        val (safePage, line) = formatSinglePageErrorLine(pageName, reason, diagnosticCode)
+        synchronized(errorsFileLock) {
+            batch.record(safePage, line)
+        }
+    }
+
+    private suspend fun unregisterAndFlushChapterErrorBatch(chapterDir: UniFile, batch: ChapterErrorBatch) {
+        val pending = synchronized(errorsFileLock) {
+            activeChapterErrorBatches.remove(batch)
+            batch.snapshot()
+        }
+        if (pending.isEmpty()) return
+        flushChapterErrors(chapterDir, pending)
+    }
+
+    private suspend fun flushChapterErrors(chapterDir: UniFile, pending: Map<String, String>) {
+        if (pending.isEmpty()) return
+        try {
+            withContext(NonCancellable) {
+                manifestMutex.withLock {
+                    synchronized(errorsFileLock) {
+                        val existing = readErrorLinesForUpdate(chapterDir, MAX_PAGE_DIAGNOSTIC_BYTES)
+                        val pendingPrefixes = pending.keys.mapTo(HashSet(pending.size)) { "$it\t" }
+                        val kept = existing.filterNot { line ->
+                            val tab = line.indexOf('\t')
+                            tab > 0 && line.substring(0, tab + 1) in pendingPrefixes
+                        }
+                        val merged = ArrayList<String>(kept.size + pending.size)
+                        var totalBytes = 0
+                        for (line in kept) {
+                            val lineBytes = line.toByteArray(Charsets.UTF_8).size
+                            val added = if (merged.isEmpty()) lineBytes else lineBytes + 1
+                            if (totalBytes + added > MAX_PAGE_DIAGNOSTIC_BYTES) break
+                            merged += line
+                            totalBytes += added
+                        }
+                        for (line in pending.values) {
+                            val lineBytes = line.toByteArray(Charsets.UTF_8).size
+                            val added = if (merged.isEmpty()) lineBytes else lineBytes + 1
+                            if (totalBytes + added > MAX_PAGE_DIAGNOSTIC_BYTES) break
+                            merged += line
+                            totalBytes += added
+                        }
+                        if (merged == existing) return@synchronized
+                        val updated = merged.joinToString("\n").toByteArray(Charsets.UTF_8)
+                        check(updated.size <= MAX_PAGE_DIAGNOSTIC_BYTES) { "Page diagnostics exceed storage bound" }
+                        check(overwriteBytes(chapterDir, ERRORS_FILE, updated)) { "Cannot record page diagnostics" }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Error) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "寫翻譯錯誤檔失敗 ${chapterDir.name}" }
+        }
+    }
+
+    internal suspend fun flushChapterErrorsForTest(
+        chapterDir: UniFile,
+        errors: List<Pair<String, String>>,
+    ) {
+        val batch = registerChapterErrorBatch(chapterDir)
+        try {
+            for ((page, reason) in errors) {
+                recordBatchedPageError(batch, page, reason)
+            }
+        } finally {
+            unregisterAndFlushChapterErrorBatch(chapterDir, batch)
+        }
+    }
+
+    internal suspend fun flushChapterErrorsWithClearInterleavingForTest(
+        chapterDir: UniFile,
+        failedPages: List<Pair<String, String>>,
+        resolvedPage: String,
+    ) {
+        val batch = registerChapterErrorBatch(chapterDir)
+        try {
+            for ((page, reason) in failedPages) {
+                recordBatchedPageError(batch, page, reason)
+            }
+            synchronized(errorsFileLock) {
+                invalidateBatchedPageErrorLocked(chapterDir, sanitizeErrorField(resolvedPage))
+            }
+        } finally {
+            unregisterAndFlushChapterErrorBatch(chapterDir, batch)
+        }
+    }
 
     /**
      * reader 單頁路徑把一頁的失敗原因寫進該話錯誤檔（[ERRORS_FILE]，行格式同佇列：`<頁名>\t<原因>`）：同頁舊的翻譯錯誤行換成
@@ -4916,20 +5381,24 @@ class PageTranslator(private val context: Context) {
         reason: String,
         diagnosticCode: TranslationFailureCode? = null,
     ) {
-        // The page prefix and legacy reason stay unchanged; only explicit typed metadata is appended.
-        val safePage = sanitizeErrorField(pageName)
-        val safeReason = sanitizeErrorField(reason).ifEmpty { "Translation failed" }
-        val diagnostic = diagnosticCode?.let { "$safeReason\t[failure=${it.wireValue}]" } ?: safeReason
+        val (safePage, replacement) = formatSinglePageErrorLine(pageName, reason, diagnosticCode)
         try {
             withContext(NonCancellable) {
                 manifestMutex.withLock {
                     synchronized(errorsFileLock) {
-                        val kept = readErrorLinesForUpdate(chapterDir).filterNot { it.startsWith("$safePage\t") }
+                        invalidateBatchedPageErrorLocked(chapterDir, safePage)
+                        val lines = readErrorLinesForUpdate(chapterDir, MAX_PAGE_DIAGNOSTIC_BYTES)
+                        val prefix = "$safePage\t"
+                        val matches = lines.filter { it.startsWith(prefix) }
+                        if (matches.size == 1 && matches.single() == replacement) return@synchronized
+                        val kept = lines.filterNot { it.startsWith(prefix) }
+                        val updated = (kept + replacement).joinToString("\n").toByteArray()
+                        check(updated.size <= MAX_PAGE_DIAGNOSTIC_BYTES) { "Page diagnostics exceed storage bound" }
                         check(
                             overwriteBytes(
                                 chapterDir,
                                 ERRORS_FILE,
-                                (kept + "$safePage\t$diagnostic").joinToString("\n").toByteArray(),
+                                updated,
                             ),
                         ) { "Cannot record page diagnostic" }
                     }
@@ -5005,6 +5474,7 @@ class PageTranslator(private val context: Context) {
         try {
             manifestMutex.withLock {
                 val (file, kept) = synchronized(errorsFileLock) {
+                    invalidateBatchedPageErrorLocked(chapterDir, safePage)
                     val existingFile = LocalChapterStorage.findExistingFileStrict(
                         chapterDir,
                         ERRORS_FILE,
@@ -5048,14 +5518,14 @@ class PageTranslator(private val context: Context) {
     }
 
     /** Missing diagnostics are empty; unreadable diagnostics cannot authorize overwriting other owners. */
-    private fun readErrorLinesForUpdate(chapterDir: UniFile): List<String> {
+    private fun readErrorLinesForUpdate(chapterDir: UniFile, maxBytes: Int = MAX_SIDECAR_TEXT_BYTES): List<String> {
         val file = LocalChapterStorage.findExistingFileStrict(
             chapterDir,
             ERRORS_FILE,
             true,
             "Invalid translation error file",
         ) ?: return emptyList()
-        val text = readBoundedText(chapterDir, file, MAX_SIDECAR_TEXT_BYTES)
+        val text = readBoundedText(chapterDir, file, maxBytes)
             ?: throw java.io.IOException("Cannot read translation error file")
         return text.lineSequence().filter { it.isNotBlank() }.toList()
     }
@@ -5465,7 +5935,11 @@ class PageTranslator(private val context: Context) {
                 )
             }
             // mask 改存獨立檔 → materials 不帶 mask（預設空字串、不序列化進 json）。
-            val materials = PageMaterials(method = method, regions = regions)
+            val materials = PageMaterials(
+                method = method,
+                regions = regions,
+                renderVersion = AidokuRenderer.RENDER_VERSION,
+            )
             val jsonOk = overwriteBytes(dir, "$base.json", MATERIALS_JSON.encodeToString(materials).toByteArray())
             check(jsonOk) { "Cannot save translation regions" }
             // 完整素材接手：之前只存夜讀素材時留下的文字框檔用不到了（夜讀先看完整 json），刪掉免得留著過期的一份。
@@ -5910,6 +6384,7 @@ class PageTranslator(private val context: Context) {
     /** Caller holds page lock and manifest lock after confirmed page deletion. */
     private fun clearDeletedPageErrorsLocked(chapterDir: UniFile, pageName: String) {
         synchronized(errorsFileLock) {
+            invalidateBatchedPageErrorLocked(chapterDir, sanitizeErrorField(pageName))
             val file = LocalChapterStorage.findExistingFileStrict(
                 chapterDir,
                 ERRORS_FILE,
@@ -5983,8 +6458,14 @@ class PageTranslator(private val context: Context) {
         // 重繪素材子夾（章內）：放原圖 + 遮罩/文字區 json。reader 列頁只看頂層圖檔 → 忽略此子夾。
         private const val MATERIALS_DIR = ".yakuyomi"
         private const val MAX_PAGE_BYTES = 192 * 1024 * 1024
+        private const val MAX_TRANSLATION_PAGE_BYTES = 32 * 1024 * 1024
+        private const val MAX_TRANSLATION_OUTPUT_BYTES = 64 * 1024 * 1024
+        internal const val MAX_CONCURRENT_TRANSLATION_BYTES = 192L * 1024 * 1024
+        private const val MIN_TRANSLATION_MEMORY_ESTIMATE_BYTES = 16L * 1024 * 1024
+        internal const val MAX_CHAPTER_PAGES = SafeArchiveRewrite.MAX_ENTRIES
         internal const val MAX_MATERIALS_JSON_BYTES = 16 * 1024 * 1024
         internal const val MAX_SIDECAR_TEXT_BYTES = 2 * 1024 * 1024
+        internal const val MAX_PAGE_DIAGNOSTIC_BYTES = 256 * 1024
         private val ERROR_LINE_CONTROL = Regex("[\\r\\n\\t]+")
         private const val MAX_ERROR_MESSAGE_CHARS = 240
         private const val STALE_MATERIALS_OWNERSHIP_ERROR =
@@ -6062,6 +6543,212 @@ class PageTranslator(private val context: Context) {
          * Writers acquire [manifestMutex] before this monitor; no coroutine suspension is allowed here.
          */
         private val errorsFileLock = Any()
+        private val activeChapterErrorBatches = mutableListOf<ChapterErrorBatch>()
+        private val translationMemoryBudget = TranslationMemoryBudget(MAX_CONCURRENT_TRANSLATION_BYTES)
+
+        private fun formatSinglePageErrorLine(
+            pageName: String,
+            reason: String,
+            diagnosticCode: TranslationFailureCode? = null,
+        ): Pair<String, String> {
+            // The page prefix and legacy reason stay unchanged; only explicit typed metadata is appended.
+            val safePage = sanitizeErrorField(pageName)
+            val safeReason = sanitizeErrorField(reason).ifEmpty { "Translation failed" }
+            val diagnostic = diagnosticCode?.let { "$safeReason\t[failure=${it.wireValue}]" } ?: safeReason
+            return safePage to "$safePage\t$diagnostic"
+        }
+
+        private fun invalidateBatchedPageErrorLocked(chapterDir: UniFile, safePage: String) {
+            val chapterKey = chapterDir.uri.toString()
+            for (batch in activeChapterErrorBatches) {
+                if (batch.chapterKey == chapterKey) batch.invalidate(safePage)
+            }
+        }
+
+        private fun batchedErrorPagesLocked(chapterDir: UniFile): List<String> {
+            val chapterKey = chapterDir.uri.toString()
+            val out = mutableListOf<String>()
+            for (batch in activeChapterErrorBatches) {
+                if (batch.chapterKey == chapterKey) out += batch.pendingKeys()
+            }
+            return out
+        }
+
+        internal fun estimatePageTranslationBytes(width: Int, height: Int, encodedBytes: Long): Long {
+            val safeEncoded = encodedBytes.coerceIn(0L, MAX_TRANSLATION_PAGE_BYTES.toLong())
+            if (width <= 0 || height <= 0) {
+                return maxOf(MIN_TRANSLATION_MEMORY_ESTIMATE_BYTES, safeEncoded * 2L)
+            }
+            val pixels = width.toLong() * height.toLong()
+            // Input ARGB bitmap + output ARGB bitmap (8 B/px) plus encoded output/mask headroom.
+            val estimate = pixels * 8L + safeEncoded * 2L
+            return maxOf(MIN_TRANSLATION_MEMORY_ESTIMATE_BYTES, estimate)
+        }
+
+        private class ChapterErrorBatch(val chapterKey: String) {
+            private val entries = LinkedHashMap<String, String>()
+            private var totalBytes = 0
+
+            fun record(safePage: String, line: String) {
+                val previous = entries.remove(safePage)
+                if (previous != null) {
+                    totalBytes = (totalBytes - previous.toByteArray(Charsets.UTF_8).size - 1).coerceAtLeast(0)
+                }
+                val lineBytes = line.toByteArray(Charsets.UTF_8).size
+                val added = if (entries.isEmpty()) lineBytes else lineBytes + 1
+                if (totalBytes + added > MAX_PAGE_DIAGNOSTIC_BYTES) return
+                entries[safePage] = line
+                totalBytes += added
+            }
+
+            fun invalidate(safePage: String) {
+                val removed = entries.remove(safePage) ?: return
+                totalBytes = (totalBytes - removed.toByteArray(Charsets.UTF_8).size - 1).coerceAtLeast(0)
+            }
+
+            fun pendingKeys(): Set<String> = entries.keys.toSet()
+
+            fun snapshot(): Map<String, String> = LinkedHashMap(entries)
+        }
+
+        private class RollbackSnapshot(
+            private val tempFile: java.io.File?,
+            private val memoryBytes: ByteArray?,
+            private val maxBytes: Int,
+        ) : java.io.Closeable {
+            fun readVerified(expectedSha256: String): ByteArray {
+                val bytes = memoryBytes ?: run {
+                    val file = checkNotNull(tempFile)
+                    check(file.length() in 1..maxBytes) { "Rollback snapshot exceeds storage bound" }
+                    file.readBytes()
+                }
+                check(PartialPageStore.sha256(bytes) == expectedSha256) { "Rollback snapshot digest mismatch" }
+                return bytes
+            }
+
+            override fun close() {
+                tempFile?.delete()
+            }
+        }
+
+        private class BoundedByteArrayOutputStream(
+            private val maxBytes: Int,
+            private val overflowMessage: String,
+            initialCapacity: Int = 8192,
+        ) : java.io.ByteArrayOutputStream(minOf(initialCapacity, maxBytes).coerceAtLeast(32)) {
+            override fun write(b: Int) {
+                check(count + 1 <= maxBytes) { overflowMessage }
+                super.write(b)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                check(len >= 0 && count.toLong() + len <= maxBytes) { overflowMessage }
+                super.write(b, off, len)
+            }
+
+            fun toTrimmedByteArray(): ByteArray = if (count == buf.size) buf else buf.copyOf(count)
+        }
+
+        /**
+         * Process-wide cross-page translation memory budget.
+         *
+         * Admits concurrent pages while aggregate estimated heap stays within [maxBytes],
+         * while allowing a single page to proceed when idle so valid large pages never deadlock.
+         */
+        internal class TranslationMemoryBudget(
+            val maxBytes: Long = MAX_CONCURRENT_TRANSLATION_BYTES,
+        ) {
+            private val lock = Any()
+            private var inUseBytes = 0L
+            private val waiters = ArrayDeque<Waiter>()
+
+            private class Waiter(val bytes: Long, val cont: CancellableContinuation<Unit>)
+
+            internal class Lease(
+                private val budget: TranslationMemoryBudget,
+                val bytes: Long,
+            ) : java.io.Closeable {
+                private val released = java.util.concurrent.atomic.AtomicBoolean(false)
+
+                override fun close() {
+                    if (released.compareAndSet(false, true)) {
+                        budget.release(bytes)
+                    }
+                }
+            }
+
+            suspend fun acquire(bytes: Long): Lease {
+                val charge = bytes.coerceAtLeast(1L)
+                val acquired = synchronized(lock) {
+                    if (waiters.isEmpty() && canAdmitLocked(charge)) {
+                        inUseBytes += charge
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (acquired) return Lease(this, charge)
+                suspendCancellableCoroutine<Unit> { cont ->
+                    val waiter = Waiter(charge, cont)
+                    val grantedNow = synchronized(lock) {
+                        if (waiters.isEmpty() && canAdmitLocked(charge)) {
+                            inUseBytes += charge
+                            true
+                        } else {
+                            waiters.addLast(waiter)
+                            false
+                        }
+                    }
+                    if (grantedNow) {
+                        resumeGranted(waiter)
+                    } else {
+                        cont.invokeOnCancellation {
+                            val toResume = synchronized(lock) {
+                                waiters.remove(waiter)
+                                drainLocked()
+                            }
+                            toResume.forEach(::resumeGranted)
+                        }
+                    }
+                }
+                return Lease(this, charge)
+            }
+
+            private fun resumeGranted(waiter: Waiter) {
+                waiter.cont.resume(Unit) { _, _, _ ->
+                    release(waiter.bytes)
+                }
+            }
+
+            private fun canAdmitLocked(charge: Long): Boolean =
+                inUseBytes == 0L || inUseBytes + charge <= maxBytes
+
+            private fun release(bytes: Long) {
+                val toResume = synchronized(lock) {
+                    inUseBytes = (inUseBytes - bytes).coerceAtLeast(0L)
+                    drainLocked()
+                }
+                toResume.forEach(::resumeGranted)
+            }
+
+            private fun drainLocked(): List<Waiter> {
+                val resumed = mutableListOf<Waiter>()
+                while (waiters.isNotEmpty()) {
+                    val head = waiters.first()
+                    if (!head.cont.isActive) {
+                        waiters.removeFirst()
+                        continue
+                    }
+                    if (!canAdmitLocked(head.bytes)) break
+                    waiters.removeFirst()
+                    inUseBytes += head.bytes
+                    resumed += head
+                }
+                return resumed
+            }
+
+            internal fun inUseBytesForTest(): Long = synchronized(lock) { inUseBytes }
+        }
 
         /**
          * 頁鎖（分條，行程內共用）：同一頁的「進場檢查」與「落地」（存原檔 → 覆蓋頁檔 → 存素材 → 記清單）不交錯。
@@ -6115,7 +6802,10 @@ class PageTranslator(private val context: Context) {
                     ExifInterface.TAG_ORIENTATION,
                     ExifInterface.ORIENTATION_NORMAL,
                 )
-            } catch (_: Exception) {
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                logcat(LogPriority.WARN, e) { "Failed to read EXIF orientation; keeping decoded bitmap" }
                 return decoded
             }
             val matrix = Matrix()
@@ -6157,6 +6847,8 @@ data class PageMaterials(
     val regions: List<RegionMaterial>,
     /** 舊格式：二值化 seg 遮罩內嵌 base64(NO_WRAP) PNG。新格式遮罩改存獨立檔 `<base>.mask.png`、此欄留空（相容讀舊素材）。 */
     val mask: String = "",
+    /** Renderer version stamp produced by `AidokuRenderer.RENDER_VERSION`; null for legacy saved materials. */
+    val renderVersion: String? = null,
 )
 
 /** 一個文字區的重繪素材。 */

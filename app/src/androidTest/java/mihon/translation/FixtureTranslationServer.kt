@@ -79,12 +79,13 @@ internal class FixtureTranslationServer(private val model: String = "fixture-mod
                     val request = bytes.toString(Charsets.UTF_8)
                     val body = JSONObject(request)
                     check(body.getString("model") == model)
-                    check(!body.getBoolean("stream"))
+                    check(!body.optBoolean("stream", false))
                     val messages = body.getJSONArray("messages")
-                    // 2 = no example. 4 = the Japanese→Korean example EngineConfigMapping injects for the app's
-                    // default Korean target (KoreanTranslationConfigTest pins the same pair). Anything else,
+                    val isAidokuJson = body.has("response_format")
+                    // 2 = no example. 4 = the Japanese→Korean example EngineConfigMapping injects for the legacy
+                    // Korean target (KoreanTranslationConfigTest pins the same pair). Anything else,
                     // including the built-in Chinese example, must not reach a Korean-target server.
-                    check(messages.length() == 2 || messages.length() == 4)
+                    check(messages.length() == 2 || (!isAidokuJson && messages.length() == 4))
                     check(messages.getJSONObject(0).getString("role") == "system")
                     check(messages.getJSONObject(0).getString("content").contains("Korean"))
                     if (messages.length() == 4) {
@@ -97,12 +98,34 @@ internal class FixtureTranslationServer(private val model: String = "fixture-mod
                     check(userMessage.getString("role") == "user")
                     val source = userMessage.getString("content")
                     check(!request.contains("image_url"))
-                    val regions = JSONArray(source)
-                    val ids = (0 until regions.length()).map { index ->
-                        val region = regions.getJSONObject(index)
-                        check(region.getInt("id") == index + 1)
-                        check(region.getString("text").isNotBlank())
-                        region.getInt("id").toString()
+                    var expectsType = false
+                    var expectsTerms = false
+                    val ids = if (isAidokuJson) {
+                        val schema = body.getJSONObject("response_format")
+                            .getJSONObject("json_schema")
+                            .getJSONObject("schema")
+                        val requiredRoot = schema.getJSONArray("required")
+                        val requiredKeys = (0 until requiredRoot.length()).map { requiredRoot.getString(it) }.toSet()
+                        expectsTerms = "terms" in requiredKeys
+                        expectsType = schema.getJSONObject("properties")
+                            .getJSONObject("translations")
+                            .getJSONObject("items")
+                            .getJSONObject("properties")
+                            .has("type")
+                        val segments = JSONObject(source).getJSONArray("segments")
+                        (0 until segments.length()).map { index ->
+                            val seg = segments.getJSONObject(index)
+                            check(seg.getString("source").isNotBlank())
+                            seg.getString("id")
+                        }
+                    } else {
+                        val regions = JSONArray(source)
+                        (0 until regions.length()).map { index ->
+                            val region = regions.getJSONObject(index)
+                            check(region.getInt("id") == index + 1)
+                            check(region.getString("text").isNotBlank())
+                            region.getInt("id").toString()
+                        }
                     }
                     check(ids.isNotEmpty())
                     requests += source
@@ -118,7 +141,20 @@ internal class FixtureTranslationServer(private val model: String = "fixture-mod
                         disconnectedRequests += requestNumber
                         return@use
                     }
-                    val translated = if (malformedResponse) {
+                    val translated = if (isAidokuJson) {
+                        val arr = JSONArray()
+                        ids.forEachIndexed { idx, id ->
+                            val itemId = if (malformedResponse && idx == ids.lastIndex) "wrong-id-99" else id
+                            val item = JSONObject()
+                                .put("id", itemId)
+                                .put("text", "안녕하세요. 오늘도 잘 부탁드립니다.")
+                            if (expectsType) item.put("type", "dialogue")
+                            arr.put(item)
+                        }
+                        val env = JSONObject().put("translations", arr)
+                        if (expectsTerms) env.put("terms", JSONArray())
+                        env.toString()
+                    } else if (malformedResponse) {
                         ids.dropLast(1).joinToString("\n") { "<|$it|>안녕하세요." } + "\n<|99|>잘못된 번호"
                     } else {
                         ids.joinToString("\n") { "<|$it|>안녕하세요. 오늘도 잘 부탁드립니다." }
@@ -128,7 +164,17 @@ internal class FixtureTranslationServer(private val model: String = "fixture-mod
                     val response = when (status) {
                         200 -> JSONObject().put(
                             "choices",
-                            JSONArray().put(JSONObject().put("message", JSONObject().put("content", translated))),
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("index", 0)
+                                    .put("finish_reason", "stop")
+                                    .put(
+                                        "message",
+                                        JSONObject()
+                                            .put("role", "assistant")
+                                            .put("content", translated),
+                                    ),
+                            ),
                         ).toString().let { if (duplicateCompletion) it + it else it }
                         400 -> """{"error":{"message":"thinking not supported"}}"""
                         401 -> """{"error":{"message":"unauthorized"}}"""

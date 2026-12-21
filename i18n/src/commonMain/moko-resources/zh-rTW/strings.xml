@@ -1181,7 +1181,7 @@
     <string name="pref_translation_tate_chu_yoko">縱中橫</string>
     <string name="pref_translation_tate_chu_yoko_summary">直排時把連續短 ASCII 串（2–4 字的數字/字母，或「!?」）在一格內水平並排，年齡「20」或「!?」不再上下堆疊歪頭讀。只影響直排內的 ASCII、CJK 不變。</string>
     <string name="pref_translation_temperature">LLM 溫度</string>
-    <string name="pref_translation_temperature_desc">LLM 取樣溫度；0.0–1.0。低（往 0）＝更一致、更貼字直譯；高（往 1）＝更靈活但可能偏離原意。多數人不用動</string>
+    <string name="pref_translation_temperature_desc">LLM 取樣溫度；0.0–2.0。低（往 0）＝更一致、更貼字直譯；較高＝更靈活但可能偏離原意。多數人不用動</string>
     <string name="pref_translation_thinking">思考模式</string>
     <string name="pref_translation_thinking_summary">讓模型先思考再回答。預設關閉：多數新模型預設會思考，但逐行翻譯漫畫從中得到的好處很小，卻會明顯變慢、token 用量數倍（更貴）。譯文品質明顯不足時再開。並非每家都能完全關閉（OpenAI o 系列只能降到最低，Gemini 3 系與 Groq GPT-OSS 只能調低）。</string>
     <string name="pref_translation_diagnostic_log">診斷紀錄</string>
@@ -1527,6 +1527,10 @@
 
     <!-- Yakuyomi：補上之前漏掉繁中對應的翻譯功能字串（設繁中卻顯示英文的修正）。 -->
     <string name="action_translate">翻譯</string>
+    <string name="manga_batch_translate">批次翻譯章節</string>
+    <string name="batch_translate_all">全部章節</string>
+    <string name="batch_translate_none_eligible">沒有可翻譯的章節</string>
+    <string name="batch_translate_all_already_translated">所選章節皆已翻譯</string>
     <string name="action_display_translation_badge">已翻章數</string>
     <string name="information_no_translations">佇列中沒有翻譯或夜讀工作</string>
     <string name="queue_all_off_message">翻譯與夜讀都已關閉。到設定開啟其中一個才能排工作</string>
@@ -1716,4 +1720,27 @@
     <string name="translation_glossary_storage_help">詞彙表儲存在裝置私有空間且未額外加密，書庫備份亦不包含詞彙表。若要移轉術語，請使用「匯出術語」。</string>
     <string name="translation_glossary_applies_next">變更將套用於之後的新翻譯嘗試。若要更新已完成頁面的譯文措辭，請重新翻譯該頁。</string>
     <string name="translation_failure_glossary_context_unavailable">無法套用詞彙表，已保留原有頁面。</string>
+    <!-- Aidoku V2 translation protocol, retry, opt-in vision, and fallback model -->
+    <string name="pref_translation_aidoku_protocol">Aidoku V2 翻譯協定</string>
+    <string name="pref_translation_aidoku_protocol_summary">使用 Aidoku V2 結構化 JSON Schema 翻譯、角色分類、系列術語投票與 S8–S10 排版。僅在舊版標記式伺服器時關閉。</string>
+    <string name="pref_translation_api_protocol">API 協定</string>
+    <string name="pref_translation_api_protocol_chat">Chat Completions (/chat/completions)</string>
+    <string name="pref_translation_api_protocol_responses">Responses (/responses)</string>
+    <string name="pref_translation_retry_count">每頁重試次數</string>
+    <string name="pref_translation_retry_count_desc">請求失敗後，在切換備援模型或判定失敗前的自動重試次數（0–10）。</string>
+    <string name="pref_translation_send_page_image">傳送頁面圖片供 OCR 校正</string>
+    <string name="pref_translation_send_page_image_summary">預設關閉（僅傳文字）。開啟後會將縮放過的頁面 JPEG 上傳至你設定的 LLM 伺服器，供支援視覺的模型校正 OCR 與角色。</string>
+    <string name="pref_translation_fallback_enabled">啟用備援模型</string>
+    <string name="pref_translation_fallback_enabled_summary">主模型失敗或回傳無效內容時，改用備援供應商或模型重試。</string>
+    <string name="pref_translation_fallback_provider">備援供應商</string>
+    <string name="pref_translation_fallback_provider_summary">目前：%1$s</string>
+    <string name="pref_translation_fallback_api_base">備援 API 位址</string>
+    <string name="pref_translation_fallback_api_base_summary">備援伺服器的基本 URL（例如 https://example.com/v1）。</string>
+    <string name="pref_translation_fallback_api_protocol">備援 API 協定</string>
+    <string name="pref_translation_fallback_api_key">備援 API 金鑰</string>
+    <string name="pref_translation_fallback_api_key_summary">%1$s 的 API 金鑰（裝置端加密儲存；端點與供應商相同且留空時沿用主金鑰）。</string>
+    <string name="pref_translation_fallback_model">備援模型</string>
+    <string name="pref_translation_fallback_model_default_summary">預設：%1$s</string>
+    <string name="pref_translation_fallback_retry_count">備援重試次數</string>
+    <string name="pref_translation_fallback_retry_count_desc">備援模型的自動重試次數（0–10）。</string>
 </resources>

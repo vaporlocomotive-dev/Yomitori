@@ -125,6 +125,7 @@ fun MangaScreen(
     // For top action menu
     onShareClicked: (() -> Unit)?,
     onDownloadActionClicked: ((DownloadAction) -> Unit)?,
+    onBatchTranslateActionClicked: ((BatchTranslateAction) -> Unit)? = null,
     onEditCategoryClicked: (() -> Unit)?,
     onEditFetchIntervalClicked: (() -> Unit)?,
     onSetAnchorClicked: (() -> Unit)?,
@@ -189,6 +190,7 @@ fun MangaScreen(
                 onCoverClicked = onCoverClicked,
                 onShareClicked = onShareClicked,
                 onDownloadActionClicked = onDownloadActionClicked,
+                onBatchTranslateActionClicked = onBatchTranslateActionClicked,
                 onEditCategoryClicked = onEditCategoryClicked,
                 onEditIntervalClicked = onEditFetchIntervalClicked,
                 onSetAnchorClicked = onSetAnchorClicked,
@@ -233,6 +235,7 @@ fun MangaScreen(
                 onCoverClicked = onCoverClicked,
                 onShareClicked = onShareClicked,
                 onDownloadActionClicked = onDownloadActionClicked,
+                onBatchTranslateActionClicked = onBatchTranslateActionClicked,
                 onEditCategoryClicked = onEditCategoryClicked,
                 onEditIntervalClicked = onEditFetchIntervalClicked,
                 onSetAnchorClicked = onSetAnchorClicked,
@@ -288,6 +291,7 @@ private fun MangaScreenSmallImpl(
     // For top action menu
     onShareClicked: (() -> Unit)?,
     onDownloadActionClicked: ((DownloadAction) -> Unit)?,
+    onBatchTranslateActionClicked: ((BatchTranslateAction) -> Unit)? = null,
     onEditCategoryClicked: (() -> Unit)?,
     onEditIntervalClicked: (() -> Unit)?,
     onSetAnchorClicked: (() -> Unit)?,
@@ -350,6 +354,7 @@ private fun MangaScreenSmallImpl(
                 navigateUp = navigateUp,
                 onClickFilter = onFilterClicked,
                 onClickShare = onShareClicked,
+                onClickBatchTranslate = onBatchTranslateActionClicked,
                 onClickDownload = onDownloadActionClicked,
                 onClickEditCategory = onEditCategoryClicked,
                 onClickRefresh = onRefresh,
@@ -550,6 +555,7 @@ fun MangaScreenLargeImpl(
     // For top action menu
     onShareClicked: (() -> Unit)?,
     onDownloadActionClicked: ((DownloadAction) -> Unit)?,
+    onBatchTranslateActionClicked: ((BatchTranslateAction) -> Unit)? = null,
     onEditCategoryClicked: (() -> Unit)?,
     onEditIntervalClicked: (() -> Unit)?,
     onSetAnchorClicked: (() -> Unit)?,
@@ -605,6 +611,7 @@ fun MangaScreenLargeImpl(
                 navigateUp = navigateUp,
                 onClickFilter = onFilterButtonClicked,
                 onClickShare = onShareClicked,
+                onClickBatchTranslate = onBatchTranslateActionClicked,
                 onClickDownload = onDownloadActionClicked,
                 onClickEditCategory = onEditCategoryClicked,
                 onClickRefresh = onRefresh,
@@ -816,8 +823,7 @@ private fun SharedMangaBottomActionMenu(
         onTranslateClicked = {
             onTranslateChapter!!(selected.toList())
         }.takeIf {
-            // 只在選取含已下載章時顯示翻譯鈕（翻譯對象＝下載頁圖；與單列指示器一致）
-            onTranslateChapter != null && selected.fastAny { it.downloadState == Download.State.DOWNLOADED }
+            onTranslateChapter != null && selected.isNotEmpty()
         },
         onReRenderClicked = {
             pendingReRender = selected.toList() // 先開選法對話框，選定去字法後才排重繪

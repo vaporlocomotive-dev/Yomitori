@@ -56,7 +56,7 @@ internal class GuidesStep(
     }
 }
 
-const val GETTING_STARTED_URL = "https://github.com/hvboq/Yomitori#readme"
+const val GETTING_STARTED_URL = "https://github.com/vaporlocomotive-dev/Yomitori#readme"
 
 @PreviewLightDark
 @Composable

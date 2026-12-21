@@ -58,6 +58,18 @@ class LocalSourceComicInfoLimitTest {
     }
 
     @Test
+    fun `parseComicInfoXml rejects doctype and entity declarations`() {
+        val xxe = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <!DOCTYPE ComicInfo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+            <ComicInfo><Series>&xxe;</Series></ComicInfo>
+        """.trimIndent().toByteArray()
+        shouldThrow<IOException> {
+            LocalSource.parseComicInfoXml(xxe, testXml)
+        }
+    }
+
+    @Test
     fun `archive ComicInfo copy parses before writing and leaves no partial file on limit parse or write failure`(
         @TempDir tempDir: Path,
     ): Unit = runBlocking {

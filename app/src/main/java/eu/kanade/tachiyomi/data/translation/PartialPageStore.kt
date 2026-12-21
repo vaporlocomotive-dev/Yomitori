@@ -251,7 +251,11 @@ internal class PartialPageStore(
         val namesByPrefix = journalNamesByPrefix(preloadedPartialNames)
         val groups = namesByPrefix.filterValues { names -> names.any { it.endsWith(".commit") || it.endsWith(".wip") } }
         if (groups.isEmpty()) return result
-        val doneByPrefix = done.groupBy(::prefix)
+        val doneByPrefix = mutableMapOf<String, MutableList<String>>()
+        for (page in done) {
+            val pagePrefix = prefix(page)
+            if (pagePrefix in groups) doneByPrefix.getOrPut(pagePrefix) { mutableListOf() }.add(page)
+        }
         for ((pagePrefix, names) in groups) {
             val pages = names.filter { it.endsWith(".record") }.mapNotNull { file ->
                 runCatching { decodeState(io.readMaterial(file, MAX_RECORD_BYTES) ?: return@runCatching null) }

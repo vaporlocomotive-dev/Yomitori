@@ -1,7 +1,10 @@
 package mihon.source.aidoku
 
 import okhttp3.Call
+import okhttp3.Cookie
+import okhttp3.CookieJar
 import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -35,7 +38,10 @@ internal sealed interface AidokuStoreItem {
         var body: ByteArray? = null,
         var timeoutSeconds: Double? = null,
         @Volatile var response: HttpResponseItem? = null,
-    ) : AidokuStoreItem
+    ) : AidokuStoreItem {
+        @Volatile
+        internal var trackedRid: Int = -1
+    }
 
     class HttpResponseItem(
         val url: String,
@@ -109,19 +115,58 @@ internal class AidokuHostStore(
     }
 
     fun put(item: AidokuStoreItem): Int {
-        if (items.size >= MAX_OPEN_HANDLES) {
-            throw IOException("Aidoku host handle limit exceeded ($MAX_OPEN_HANDLES)")
-        }
         val itemBytes = estimateItemMemoryBytes(item)
         synchronized(memoryLock) {
+            if (items.size >= MAX_OPEN_HANDLES) {
+                item.release()
+                throw IOException("Aidoku host handle limit exceeded ($MAX_OPEN_HANDLES)")
+            }
             if (totalTrackedMemoryBytes + itemBytes > maxTotalMemoryBytes) {
+                item.release()
                 throw IOException("Aidoku host memory budget exceeded ($maxTotalMemoryBytes)")
             }
             val rid = nextRid.getAndIncrement()
+            if (item is AidokuStoreItem.HttpRequestItem) {
+                item.trackedRid = rid
+            }
             items[rid] = item
             trackedMemoryByRid[rid] = itemBytes
             totalTrackedMemoryBytes += itemBytes
             return rid
+        }
+    }
+
+    internal fun setRequestHeader(item: AidokuStoreItem.HttpRequestItem, key: String, value: String): Boolean {
+        synchronized(item.headers) {
+            if (key !in item.headers && item.headers.size >= MAX_HEADERS_PER_REQUEST) {
+                return false
+            }
+            item.headers[key] = value
+            return true
+        }
+    }
+
+    internal fun setRequestBody(item: AidokuStoreItem.HttpRequestItem, body: ByteArray): Boolean {
+        val rid = item.trackedRid
+        synchronized(memoryLock) {
+            val prevTracked = if (rid > 0) trackedMemoryByRid[rid] else null
+            val responseBytes = item.response?.data?.size?.toLong() ?: 0L
+            val newItemBytes = body.size.toLong() + responseBytes
+            if (prevTracked != null) {
+                val delta = newItemBytes - prevTracked
+                if (delta > 0L && totalTrackedMemoryBytes + delta > maxTotalMemoryBytes) {
+                    return false
+                }
+                item.body = body
+                trackedMemoryByRid[rid] = newItemBytes
+                totalTrackedMemoryBytes = (totalTrackedMemoryBytes + delta).coerceAtLeast(0L)
+            } else {
+                if (totalTrackedMemoryBytes + body.size.toLong() > maxTotalMemoryBytes) {
+                    return false
+                }
+                item.body = body
+            }
+            return true
         }
     }
 
@@ -191,7 +236,7 @@ internal class AidokuHostStore(
         }
         val rawWindowMs = period.toLong().coerceAtMost(1_000_000L) * multiplier
         synchronized(requestTimestampsMs) {
-            rateLimitPermits = permits
+            rateLimitPermits = permits.coerceAtMost(MAX_RATE_LIMIT_PERMITS)
             rateLimitWindowMs = rawWindowMs.coerceIn(1L, MAX_RATE_LIMIT_WINDOW_MS)
             (requestTimestampsMs as Object).notifyAll()
         }
@@ -244,8 +289,6 @@ internal class AidokuHostStore(
             4 -> "DELETE"
             5 -> "PATCH"
             6 -> "OPTIONS"
-            7 -> "CONNECT"
-            8 -> "TRACE"
             else -> return NET_ERR_INVALID_METHOD
         }
 
@@ -254,12 +297,16 @@ internal class AidokuHostStore(
         var hasUserAgent = false
         var contentType: String? = null
         val headersSnapshot = synchronized(item.headers) { item.headers.toList() }
-        for ((k, v) in headersSnapshot) {
-            if (!isValidHeaderName(k)) continue
-            if (k.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
-            if (k.equals("Content-Type", ignoreCase = true)) contentType = v
-            val sanitized = sanitizeHeaderValue(k, v) ?: continue
-            reqBuilder.header(k, sanitized)
+        try {
+            for ((k, v) in headersSnapshot) {
+                if (!isAllowedWasmHeader(k, v)) return NET_ERR_INVALID_STRING
+                if (k.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
+                if (k.equals("Content-Type", ignoreCase = true)) contentType = v
+                val sanitized = sanitizeHeaderValue(k, v) ?: return NET_ERR_INVALID_STRING
+                reqBuilder.header(k, sanitized)
+            }
+        } catch (_: IllegalArgumentException) {
+            return NET_ERR_INVALID_STRING
         }
         if (!hasUserAgent) {
             val ua = defaultUserAgent().trim()
@@ -278,17 +325,34 @@ internal class AidokuHostStore(
         }
         reqBuilder.method(methodName, reqBody)
 
+        val originScheme = httpUrl.scheme
+        val originHost = httpUrl.host
+        val originPort = httpUrl.port
+        val clientBuilder = httpClient.newBuilder()
+            .addNetworkInterceptor { chain ->
+                val req = chain.request()
+                val sameOrigin = req.url.scheme.equals(originScheme, ignoreCase = true) &&
+                    req.url.host.equals(originHost, ignoreCase = true) &&
+                    req.url.port == originPort
+                if (sameOrigin) {
+                    chain.proceed(req)
+                } else {
+                    val stripped = req.newBuilder()
+                    for (sensitive in CROSS_ORIGIN_STRIPPED_HEADERS) {
+                        stripped.removeHeader(sensitive)
+                    }
+                    chain.proceed(stripped.build())
+                }
+            }
         val timeoutSec = item.timeoutSeconds
-        val effectiveClient = if (timeoutSec != null && timeoutSec > 0.0) {
+        if (timeoutSec != null && timeoutSec.isFinite() && timeoutSec > 0.0) {
             val ms = (timeoutSec * 1000.0).toLong().coerceIn(500L, 120_000L)
-            httpClient.newBuilder()
+            clientBuilder
                 .connectTimeout(ms, TimeUnit.MILLISECONDS)
                 .readTimeout(ms, TimeUnit.MILLISECONDS)
                 .callTimeout(ms * 2, TimeUnit.MILLISECONDS)
-                .build()
-        } else {
-            httpClient
         }
+        val effectiveClient = clientBuilder.build()
 
         try {
             awaitRateLimitSlot(entryEpoch)
@@ -303,16 +367,31 @@ internal class AidokuHostStore(
                     }
                     val bytes = readBoundedResponseBytes(body.byteStream(), MAX_HTTP_BODY_BYTES)
                         ?: return NET_ERR_REQUEST
-                    val currentTracked = synchronized(memoryLock) { totalTrackedMemoryBytes }
-                    if (currentTracked + bytes.size.toLong() > maxTotalMemoryBytes) {
-                        return NET_ERR_REQUEST
-                    }
-                    item.response = AidokuStoreItem.HttpResponseItem(
+                    val newResponse = AidokuStoreItem.HttpResponseItem(
                         url = resp.request.url.toString(),
                         statusCode = resp.code,
                         headers = resp.headers,
                         data = bytes,
                     )
+                    synchronized(memoryLock) {
+                        val rid = item.trackedRid
+                        val prevTracked = if (rid > 0) trackedMemoryByRid[rid] else null
+                        if (prevTracked != null) {
+                            val newItemBytes = (item.body?.size ?: 0).toLong() + bytes.size.toLong()
+                            val delta = newItemBytes - prevTracked
+                            if (delta > 0L && totalTrackedMemoryBytes + delta > maxTotalMemoryBytes) {
+                                return NET_ERR_REQUEST
+                            }
+                            item.response = newResponse
+                            trackedMemoryByRid[rid] = newItemBytes
+                            totalTrackedMemoryBytes = (totalTrackedMemoryBytes + delta).coerceAtLeast(0L)
+                        } else {
+                            if (totalTrackedMemoryBytes + bytes.size.toLong() > maxTotalMemoryBytes) {
+                                return NET_ERR_REQUEST
+                            }
+                            item.response = newResponse
+                        }
+                    }
                     return 0
                 }
             } finally {
@@ -368,6 +447,8 @@ internal class AidokuHostStore(
         const val MAX_OPEN_HANDLES = 8192
         const val MAX_HTTP_BODY_BYTES = 32 * 1024 * 1024
         const val MAX_TOTAL_MEMORY_BYTES = 320L * 1024 * 1024
+        const val MAX_HEADERS_PER_REQUEST = 128
+        private const val MAX_RATE_LIMIT_PERMITS = 10_000
         const val MAX_RATE_LIMIT_WINDOW_MS = 300_000L
 
         const val NET_ERR_INVALID_DESCRIPTOR = -1
@@ -433,6 +514,40 @@ internal class AidokuHostStore(
 
         private val HEX_CHARS = "0123456789ABCDEF".toCharArray()
 
+        private val FORBIDDEN_WASM_HEADERS = setOf(
+            "host",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "upgrade",
+            "te",
+            "trailer",
+            "proxy-authorization",
+        )
+
+        internal val CROSS_ORIGIN_STRIPPED_HEADERS = setOf(
+            "Authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "Auth",
+            "Api-Key",
+            "X-Api-Key",
+            "X-Auth",
+            "X-Auth-Token",
+            "X-Access-Token",
+            "X-Session-Token",
+            "X-Csrf-Token",
+            "X-Xsrf-Token",
+            "X-Algolia-API-Key",
+            "X-Goog-Api-Key",
+        )
+
+        internal fun isAllowedWasmHeader(name: String, value: String): Boolean {
+            if (!isValidHeaderName(name) || name.length > 256 || value.length > 16 * 1024) return false
+            if (name.lowercase() in FORBIDDEN_WASM_HEADERS) return false
+            if (value.any { it == '\r' || it == '\n' || it == '\u0000' }) return false
+            return true
+        }
         fun decodeHtmlString(data: ByteArray, headers: Headers): String {
             val ct = headers["Content-Type"]
             val charsetName = ct?.split(';')
@@ -444,5 +559,70 @@ internal class AidokuHostStore(
             val charset = charsetName?.let { runCatching { Charset.forName(it) }.getOrNull() } ?: Charsets.UTF_8
             return String(data, charset)
         }
+    }
+}
+
+/**
+ * Origin tag attached to `.aix` requests so OkHttp network interceptors strip sensitive headers
+ * (`Authorization`, `Cookie`, API keys) whenever a redirect leaves the initial origin.
+ */
+internal data class AidokuRequestOrigin(
+    val scheme: String,
+    val host: String,
+    val port: Int,
+) {
+    fun matches(url: HttpUrl): Boolean =
+        url.scheme.equals(scheme, ignoreCase = true) &&
+            url.host.equals(host, ignoreCase = true) &&
+            url.port == port
+}
+
+/**
+ * Per-source in-memory [CookieJar] isolating each `.aix` source's cookies from other `.aix` sources
+ * and from the shared app [eu.kanade.tachiyomi.network.AndroidCookieJar].
+ */
+internal class SourceIsolatedCookieJar(
+    private val maxCookies: Int = 256,
+) : CookieJar {
+    private val store = LinkedHashMap<String, Cookie>()
+
+    @Synchronized
+    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        val now = System.currentTimeMillis()
+        for (cookie in cookies) {
+            val key = "${cookie.domain}|${cookie.path}|${cookie.name}"
+            if (cookie.expiresAt <= now) {
+                store.remove(key)
+            } else {
+                store.remove(key)
+                while (store.size >= maxCookies) {
+                    val oldest = store.entries.iterator()
+                    oldest.next()
+                    oldest.remove()
+                }
+                store[key] = cookie
+            }
+        }
+    }
+
+    @Synchronized
+    override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        val now = System.currentTimeMillis()
+        val iter = store.entries.iterator()
+        val matched = ArrayList<Cookie>()
+        while (iter.hasNext()) {
+            val cookie = iter.next().value
+            if (cookie.expiresAt <= now) {
+                iter.remove()
+            } else if (cookie.matches(url)) {
+                matched.add(cookie)
+            }
+        }
+        return matched
+    }
+
+    @Synchronized
+    fun clear() {
+        store.clear()
     }
 }

@@ -614,7 +614,17 @@ class LocalSource(
             return bestName
         }
 
-        private fun parseComicInfoXml(bytes: ByteArray, xml: XML): ComicInfo {
+        private val unsafeComicInfoDtdPattern = Regex("""<!\s*(?:DOCTYPE|ENTITY)\b""", RegexOption.IGNORE_CASE)
+
+        fun parseComicInfoXml(bytes: ByteArray, xml: XML): ComicInfo {
+            val charset = when {
+                bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
+                bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
+                else -> Charsets.UTF_8
+            }
+            if (unsafeComicInfoDtdPattern.containsMatchIn(String(bytes, charset))) {
+                throw IOException("ComicInfo.xml DOCTYPE/ENTITY declarations are disallowed")
+            }
             return AndroidXmlReader(ByteArrayInputStream(bytes), StandardCharsets.UTF_8.name()).use {
                 xml.decodeFromReader<ComicInfo>(it)
             }
