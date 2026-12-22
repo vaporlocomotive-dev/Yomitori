@@ -152,13 +152,17 @@ internal class AidokuWasmRuntime(
         closed = true
         cancelInFlightNetworkCalls()
         parallelExecutor.shutdownNow()
-        if (lock.tryLock()) {
-            try {
-                hostStore.clearAll()
-                instance = null
-            } finally {
-                lock.unlock()
+        try {
+            if (lock.tryLock(2, TimeUnit.SECONDS)) {
+                try {
+                    hostStore.clearAll()
+                    instance = null
+                } finally {
+                    lock.unlock()
+                }
             }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
     }
 
@@ -185,16 +189,18 @@ internal class AidokuWasmRuntime(
         filters: List<AidokuFilterValue>,
     ): AidokuMangaPageResult = withWasmCall { inst ->
         val fn = inst.exports().function("get_search_manga_list")
-        val queryRid = query?.takeIf { it.isNotEmpty() }?.let {
-            hostStore.put(AidokuStoreItem.Str(it))
-        } ?: -1
-        val filtersRid = hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodeFilterValues(filters)))
+        var queryRid = -1
+        var filtersRid = -1
         try {
+            queryRid = query?.takeIf { it.isNotEmpty() }?.let {
+                hostStore.put(AidokuStoreItem.Str(it))
+            } ?: -1
+            filtersRid = hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodeFilterValues(filters)))
             val ptr = fn.apply(queryRid.toLong(), page.toLong(), filtersRid.toLong())[0].toInt()
             decodeResult(inst, ptr) { bytes -> AidokuPostcard.decodeMangaPageResult(bytes) }
         } finally {
             if (queryRid > 0) hostStore.remove(queryRid)
-            hostStore.remove(filtersRid)
+            if (filtersRid > 0) hostStore.remove(filtersRid)
         }
     }
 
@@ -221,8 +227,9 @@ internal class AidokuWasmRuntime(
         withWasmCall { inst ->
             val fn = inst.exports().function("get_page_list")
             val mangaRid = hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodeManga(manga)))
-            val chapterRid = hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodeChapter(chapter)))
+            var chapterRid = -1
             try {
+                chapterRid = hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodeChapter(chapter)))
                 val ptr = fn.apply(mangaRid.toLong(), chapterRid.toLong())[0].toInt()
                 val pages = decodeResult(inst, ptr) { bytes -> AidokuPostcard.decodePages(bytes) }
                 val inlineImages = LinkedHashMap<Int, ByteArray>()
@@ -240,16 +247,18 @@ internal class AidokuWasmRuntime(
                 pages to inlineImages
             } finally {
                 hostStore.remove(mangaRid)
-                hostStore.remove(chapterRid)
+                if (chapterRid > 0) hostStore.remove(chapterRid)
             }
         }
 
     fun getImageRequest(url: String, context: Map<String, String>?): AidokuImageRequest = withWasmCall { inst ->
         val fn = inst.exports().function("get_image_request")
         val urlRid = hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodeString(url)))
-        val ctxRid =
-            context?.let { hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodePageContext(it))) } ?: -1
+        var ctxRid = -1
         try {
+            ctxRid = context?.let {
+                hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodePageContext(it)))
+            } ?: -1
             val resultRid = decodeResult(inst, fn.apply(urlRid.toLong(), ctxRid.toLong())[0].toInt()) { bytes ->
                 AidokuPostcard.decodeI32(bytes)
             }
@@ -321,23 +330,27 @@ internal class AidokuWasmRuntime(
         try {
             outImage = withWasmCall { inst ->
                 val fn = inst.exports().function(fnName)
-                val inputImageRid = hostStore.put(AidokuStoreItem.ImageItem(img))
+                // AidokuHostStore.put releases the item when it rejects it, so ownership is considered
+                // transferred for the outer finally even when this call throws.
                 storedInHost = true
-                val imageResponse = AidokuImageResponse(
-                    code = statusCode,
-                    headers = responseHeaders,
-                    request = AidokuImageRequest(url = requestUrl, headers = requestHeaders),
-                    imageRid = inputImageRid,
-                )
-                val responseRid = hostStore.put(
-                    AidokuStoreItem.RawBytes(AidokuPostcard.encodeImageResponse(imageResponse)),
-                )
-                val ctxRid = if (includeContext && context != null) {
-                    hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodePageContext(context)))
-                } else {
-                    -1
-                }
+                val inputImageRid = hostStore.put(AidokuStoreItem.ImageItem(img))
+                var responseRid = -1
+                var ctxRid = -1
                 try {
+                    val imageResponse = AidokuImageResponse(
+                        code = statusCode,
+                        headers = responseHeaders,
+                        request = AidokuImageRequest(url = requestUrl, headers = requestHeaders),
+                        imageRid = inputImageRid,
+                    )
+                    responseRid = hostStore.put(
+                        AidokuStoreItem.RawBytes(AidokuPostcard.encodeImageResponse(imageResponse)),
+                    )
+                    ctxRid = if (includeContext && context != null) {
+                        hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodePageContext(context)))
+                    } else {
+                        -1
+                    }
                     val rawResult = if (includeContext) {
                         fn.apply(responseRid.toLong(), ctxRid.toLong())[0].toInt()
                     } else {
@@ -351,7 +364,7 @@ internal class AidokuWasmRuntime(
                     } ?: throw AidokuSourceException("$fnName returned invalid image descriptor $outRid")
                     outItem.image
                 } finally {
-                    hostStore.remove(responseRid)
+                    if (responseRid > 0) hostStore.remove(responseRid)
                     if (ctxRid > 0) hostStore.remove(ctxRid)
                     hostStore.remove(inputImageRid)
                 }

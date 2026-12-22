@@ -4783,7 +4783,8 @@ class PageTranslator(private val context: Context) {
      * **先在記憶體裡編碼完、才開頁檔**：截斷寫一開串流就把頁檔清空了，編碼器一開始就失敗（記憶體不足、編碼器初始化失敗）的話
      * 頁檔會變成空檔。編碼失敗拋一般 IOException（頁檔一個位元組都沒碰）；開了頁檔之後才失敗拋 [PageWriteInterrupted]
      * （頁檔可能已被截斷或只寫了一半，呼叫端手上有原檔就寫回去）。一頁編碼後只有幾 MB。
-     * PNG：不透明的圖先標成沒有 alpha，寫成 RGB 而不是 RGBA（引擎輸出的 bitmap 都帶 alpha 通道，檔案會白白大一截）。
+     * 呼叫端 bitmap 只被借用，永不修改其 hasAlpha／像素；真正透明但 hasAlpha=false 的圖使用自有 alpha 複本，
+     * JPEG 則以自有白底合成，不透明 PNG 保留原 RGBA 輸出。
      */
     private fun encodePage(name: String?, bmp: Bitmap, maxBytes: Int = MAX_PAGE_BYTES): ByteArray {
         val format = WriteBackFormat.forFileName(name)
@@ -4801,25 +4802,45 @@ class PageTranslator(private val context: Context) {
             }
             WriteBackFormat.JPEG -> Bitmap.CompressFormat.JPEG
         }
-        if (format == WriteBackFormat.PNG && bmp.hasAlpha() && (runCatchingNonFatal { isOpaque(bmp) } ?: false)) {
-            bmp.setHasAlpha(false)
-        }
         var jpegPaper: Bitmap? = null
+        var ownedAlphaCopy: Bitmap? = null
         try {
-            val image = if (format == WriteBackFormat.JPEG && bmp.hasAlpha() && !isOpaque(bmp)) {
-                // JPEG cannot retain alpha. Composite physical pixels onto owned white paper,
-                // preserving the caller bitmap and the separately retained exact original.
-                Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888).also { paper ->
-                    jpegPaper = paper
-                    paper.density = bmp.density
-                    Canvas(paper).apply {
-                        drawColor(Color.WHITE)
-                        drawBitmap(bmp, null, Rect(0, 0, bmp.width, bmp.height), null)
+            val image = when {
+                format == WriteBackFormat.JPEG && !(runCatchingNonFatal { isOpaque(bmp) } ?: false) -> {
+                    // JPEG cannot retain alpha. Composite physical pixels onto owned white paper,
+                    // preserving the caller bitmap and the separately retained exact original.
+                    // A bitmap whose hasAlpha flag is false but which contains real transparency
+                    // must be copied with alpha enabled first, or Skia would skip alpha blending.
+                    val sourceWithAlpha = if (bmp.hasAlpha()) {
+                        bmp
+                    } else {
+                        bmp.copy(Bitmap.Config.ARGB_8888, false)?.also { copy ->
+                            ownedAlphaCopy = copy
+                            copy.density = bmp.density
+                            copy.setHasAlpha(true)
+                        } ?: throw java.io.IOException("頁檔編碼失敗 $name")
                     }
-                    paper.setHasAlpha(false)
+                    Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888).also { paper ->
+                        jpegPaper = paper
+                        paper.density = bmp.density
+                        Canvas(paper).apply {
+                            drawColor(Color.WHITE)
+                            drawBitmap(sourceWithAlpha, null, Rect(0, 0, bmp.width, bmp.height), null)
+                        }
+                        paper.setHasAlpha(false)
+                    }
                 }
-            } else {
-                bmp
+                format != WriteBackFormat.JPEG &&
+                    !bmp.hasAlpha() &&
+                    !(runCatchingNonFatal { isOpaque(bmp) } ?: false) -> {
+                    // A false hasAlpha flag must not drop real transparency; use an owned copy.
+                    bmp.copy(Bitmap.Config.ARGB_8888, false)?.also { copy ->
+                        ownedAlphaCopy = copy
+                        copy.density = bmp.density
+                        copy.setHasAlpha(true)
+                    } ?: throw java.io.IOException("頁檔編碼失敗 $name")
+                }
+                else -> bmp
             }
             val encoded = BoundedByteArrayOutputStream(
                 maxBytes,
@@ -4833,6 +4854,7 @@ class PageTranslator(private val context: Context) {
             return encoded.toTrimmedByteArray()
         } finally {
             jpegPaper?.recycle()
+            ownedAlphaCopy?.recycle()
         }
     }
 

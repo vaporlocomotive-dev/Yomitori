@@ -72,6 +72,31 @@ class AidokuSeriesGlossaryStoreTest {
     }
 
     @Test
+    fun `invalid utf8 glossary bytes are treated as corrupt instead of crashing load`(): Unit = runBlocking {
+        val root = tempDir.toFile()
+        val seriesKey = key(100L, "/manga/bad-utf8", mangaId = 7L)
+        val dir = File(root, AidokuSeriesGlossaryStore.DIR_NAME).apply { mkdirs() }
+        File(dir, "${seriesKey.ownerSha256}.json").writeBytes(byteArrayOf(0x7B, 0xFF.toByte(), 0xFE.toByte(), 0x7D))
+
+        val loaded = AidokuSeriesGlossaryStore(root).get(seriesKey)
+        loaded.entries.isEmpty() shouldBe true
+        loaded.pages shouldBe 0
+
+        // Invalid UTF-8 bytes inside an otherwise valid JSON string must also be rejected strictly.
+        val stringKey = key(100L, "/manga/bad-utf8-in-string", mangaId = 8L)
+        val prefix = """{"pages":1,"entries":{"a""".toByteArray(Charsets.UTF_8)
+        val suffix = """":{"votes":{"k":2},"lastPage":1}}}""".toByteArray(Charsets.UTF_8)
+        File(
+            dir,
+            "${stringKey.ownerSha256}.json",
+        ).writeBytes(prefix + byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + suffix)
+
+        val loadedString = AidokuSeriesGlossaryStore(root).get(stringKey)
+        loadedString.entries.isEmpty() shouldBe true
+        loadedString.pages shouldBe 0
+    }
+
+    @Test
     fun `clear blocks stale save resurrection and concurrent saves preserve final state`(): Unit = runBlocking {
         val root = tempDir.toFile()
         val seriesKey = key(100L, "/manga/race", mangaId = 4L)
@@ -165,8 +190,10 @@ class AidokuSeriesGlossaryStoreTest {
         (glossary.entries.size < 5_000) shouldBe true
         glossary.entries[candidateSource]?.votes?.get(promotedTarget) shouldBe 3
 
-        store.save(seriesKey, glossary)
-        val reloaded = AidokuSeriesGlossaryStore(root).get(seriesKey)
-        reloaded.page(listOf(candidateSource)) shouldContainExactly listOf(AidokuTerm(candidateSource, promotedTarget))
+        val targetFile = File(File(root, AidokuSeriesGlossaryStore.DIR_NAME), "${seriesKey.ownerSha256}.json")
+        targetFile.length().toInt() shouldBeLessThanOrEqual AidokuSeriesGlossaryStore.MAX_FILE_BYTES
+        val reloadedImmediately = AidokuSeriesGlossaryStore(root).get(seriesKey)
+        reloadedImmediately.page(listOf(candidateSource)) shouldContainExactly
+            listOf(AidokuTerm(candidateSource, promotedTarget))
     }
 }

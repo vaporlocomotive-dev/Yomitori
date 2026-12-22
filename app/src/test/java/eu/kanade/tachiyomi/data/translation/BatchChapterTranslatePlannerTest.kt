@@ -126,6 +126,42 @@ class BatchChapterTranslatePlannerTest {
     }
 
     @Test
+    fun `feedback distinguishes re-render-only, mixed, download, and empty results`() {
+        batchChapterTranslateFeedback(
+            queued = 1,
+            actuallyDownloading = 0,
+            retriedReRender = 1,
+            retriedTranslate = 0,
+            immediateTranslateCount = 0,
+            reconciledTranslated = 0,
+        ) shouldBe BatchChapterTranslateFeedback.RE_RENDER_QUEUED
+        batchChapterTranslateFeedback(
+            queued = 2,
+            actuallyDownloading = 0,
+            retriedReRender = 1,
+            retriedTranslate = 1,
+            immediateTranslateCount = 0,
+            reconciledTranslated = 0,
+        ) shouldBe BatchChapterTranslateFeedback.TRANSLATE_QUEUED
+        batchChapterTranslateFeedback(
+            queued = 2,
+            actuallyDownloading = 1,
+            retriedReRender = 0,
+            retriedTranslate = 0,
+            immediateTranslateCount = 0,
+            reconciledTranslated = 1,
+        ) shouldBe BatchChapterTranslateFeedback.TRANSLATE_QUEUED_WITH_DOWNLOAD
+        batchChapterTranslateFeedback(
+            queued = 0,
+            actuallyDownloading = 0,
+            retriedReRender = 0,
+            retriedTranslate = 0,
+            immediateTranslateCount = 0,
+            reconciledTranslated = 0,
+        ) shouldBe BatchChapterTranslateFeedback.NONE_ELIGIBLE
+    }
+
+    @Test
     fun `isLocalEpubChapter matches local epubs case-insensitively and ignores remote or cbz`() {
         isLocalEpubChapter(isLocal = true, chapterUrl = "/books/vol1.epub") shouldBe true
         isLocalEpubChapter(isLocal = true, chapterUrl = "/books/vol1.EPUB") shouldBe true

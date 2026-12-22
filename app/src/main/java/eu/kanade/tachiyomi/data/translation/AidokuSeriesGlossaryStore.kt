@@ -14,6 +14,9 @@ import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 
@@ -63,71 +66,87 @@ internal class AidokuSeriesGlossaryStore(
             }
             cache.putIfAbsent(key.ownerSha256, glossary)
 
-            val (snapPages, snapEntries) = glossary.snapshotEntries()
-            val mutableEntries = LinkedHashMap<String, StoredEntry>(snapEntries.size).apply {
-                for ((term, entry) in snapEntries) {
-                    put(
-                        term,
-                        StoredEntry(
-                            votes = LinkedHashMap(entry.votes),
-                            lastPage = entry.lastPage,
-                            pinned = entry.pinned,
-                            hidden = entry.hidden,
-                            display = entry.display,
+            var bytes: ByteArray? = null
+            for (attempt in 0 until MAX_PRUNE_ATTEMPTS) {
+                val (snapPages, snapEntries) = glossary.snapshotEntries()
+                val mutableEntries = LinkedHashMap<String, StoredEntry>(snapEntries.size).apply {
+                    for ((term, entry) in snapEntries) {
+                        put(
+                            term,
+                            StoredEntry(
+                                votes = LinkedHashMap(entry.votes),
+                                lastPage = entry.lastPage,
+                                pinned = entry.pinned,
+                                hidden = entry.hidden,
+                                display = entry.display,
+                            ),
+                        )
+                    }
+                }
+                var encoded = JSON_CODEC.encodeToString(StoredGlossary(pages = snapPages, entries = mutableEntries))
+                    .toByteArray(Charsets.UTF_8)
+                val prunedKeys = ArrayList<String>()
+                if (encoded.size > MAX_FILE_BYTES && mutableEntries.isNotEmpty()) {
+                    val order = snapEntries.entries.sortedWith(
+                        compareBy(
+                            {
+                                val e = it.value
+                                if (e.votes.values.any { v -> v >= 2 } || e.pinned != null || e.hidden) 1 else 0
+                            },
+                            { it.value.lastPage },
+                            { it.key },
                         ),
                     )
-                }
-            }
-            var bytes = JSON_CODEC.encodeToString(StoredGlossary(pages = snapPages, entries = mutableEntries))
-                .toByteArray(Charsets.UTF_8)
-            val prunedKeys = ArrayList<String>()
-            if (bytes.size > MAX_FILE_BYTES && mutableEntries.isNotEmpty()) {
-                val order = snapEntries.entries.sortedWith(
-                    compareBy(
-                        {
-                            val e = it.value
-                            if (e.votes.values.any { v -> v >= 2 } || e.pinned != null || e.hidden) 1 else 0
-                        },
-                        { it.value.lastPage },
-                        { it.key },
-                    ),
-                )
-                var cursor = 0
-                while (bytes.size > MAX_FILE_BYTES && cursor < order.size) {
-                    val remaining = order.size - cursor
-                    val dropCount = maxOf(1, remaining / 5)
-                    val end = minOf(order.size, cursor + dropCount)
-                    for (i in cursor until end) {
-                        val dropped = order[i].key
-                        mutableEntries.remove(dropped)
-                        prunedKeys.add(dropped)
+                    var cursor = 0
+                    while (encoded.size > MAX_FILE_BYTES && cursor < order.size) {
+                        val remaining = order.size - cursor
+                        val dropCount = maxOf(1, remaining / 5)
+                        val end = minOf(order.size, cursor + dropCount)
+                        for (i in cursor until end) {
+                            val dropped = order[i].key
+                            mutableEntries.remove(dropped)
+                            prunedKeys.add(dropped)
+                        }
+                        cursor = end
+                        encoded = JSON_CODEC.encodeToString(StoredGlossary(pages = snapPages, entries = mutableEntries))
+                            .toByteArray(Charsets.UTF_8)
                     }
-                    cursor = end
-                    bytes = JSON_CODEC.encodeToString(StoredGlossary(pages = snapPages, entries = mutableEntries))
-                        .toByteArray(Charsets.UTF_8)
                 }
-            }
-            if (bytes.size > MAX_FILE_BYTES) {
-                logcat(LogPriority.WARN) { "Skipping oversized Aidoku series glossary (${bytes.size} bytes)" }
-                return@withLock
-            }
-            if (prunedKeys.isNotEmpty()) {
-                onBeforePruneApply?.invoke()
-                synchronized(glossary) {
-                    for (dropped in prunedKeys) {
-                        val snap = snapEntries[dropped] ?: continue
-                        val live = glossary.entries[dropped] ?: continue
-                        val promotedOrModified =
-                            live.pinned != snap.pinned ||
-                                live.hidden != snap.hidden ||
-                                live.display != snap.display ||
-                                live.lastPage != snap.lastPage ||
-                                live.votes != snap.votes
-                        if (!promotedOrModified) {
-                            glossary.entries.remove(dropped)
+                if (encoded.size > MAX_FILE_BYTES) {
+                    logcat(LogPriority.WARN) { "Skipping oversized Aidoku series glossary (${encoded.size} bytes)" }
+                    return@withLock
+                }
+                if (prunedKeys.isNotEmpty()) {
+                    onBeforePruneApply?.invoke()
+                    var keptModified = false
+                    synchronized(glossary) {
+                        for (dropped in prunedKeys) {
+                            val snap = snapEntries[dropped] ?: continue
+                            val live = glossary.entries[dropped] ?: continue
+                            val promotedOrModified =
+                                live.pinned != snap.pinned ||
+                                    live.hidden != snap.hidden ||
+                                    live.display != snap.display ||
+                                    live.lastPage != snap.lastPage ||
+                                    live.votes != snap.votes
+                            if (promotedOrModified) {
+                                keptModified = true
+                            } else {
+                                glossary.entries.remove(dropped)
+                            }
                         }
                     }
+                    if (keptModified) continue
                 }
+                bytes = encoded
+                break
+            }
+            val payload = bytes
+            if (payload == null) {
+                logcat(LogPriority.WARN) {
+                    "Skipping Aidoku series glossary save after repeated concurrent modifications"
+                }
+                return@withLock
             }
             if (!rootDir.exists() && !rootDir.mkdirs() && !rootDir.isDirectory) {
                 throw IOException("Cannot create $rootDir")
@@ -136,7 +155,7 @@ internal class AidokuSeriesGlossaryStore(
             val tmp = File(rootDir, "${key.ownerSha256}.json.tmp")
             try {
                 tmp.outputStream().use { out ->
-                    out.write(bytes)
+                    out.write(payload)
                     out.fd.sync()
                 }
                 if (!tmp.renameTo(target)) {
@@ -204,8 +223,23 @@ internal class AidokuSeriesGlossaryStore(
                 logcat(LogPriority.WARN) { "Ignoring invalid Aidoku glossary size=$length; starting fresh" }
                 return AidokuGlossary()
             }
-            val raw = file.readText(Charsets.UTF_8)
-            val stored = JSON_CODEC.decodeFromString<StoredGlossary>(raw)
+            val stored = try {
+                val raw = Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(file.readBytes()))
+                    .toString()
+                JSON_CODEC.decodeFromString<StoredGlossary>(raw)
+            } catch (e: kotlinx.serialization.SerializationException) {
+                logcat(LogPriority.WARN, e) { "Corrupt Aidoku series glossary; starting fresh" }
+                return AidokuGlossary()
+            } catch (e: IllegalArgumentException) {
+                logcat(LogPriority.WARN, e) { "Corrupt Aidoku series glossary; starting fresh" }
+                return AidokuGlossary()
+            } catch (e: CharacterCodingException) {
+                logcat(LogPriority.WARN, e) { "Corrupt Aidoku series glossary; starting fresh" }
+                return AidokuGlossary()
+            }
             val entries = LinkedHashMap<String, AidokuGlossary.Entry>(stored.entries.size).apply {
                 for ((term, entry) in stored.entries) {
                     put(
@@ -225,9 +259,6 @@ internal class AidokuSeriesGlossaryStore(
             throw cancelled
         } catch (error: Error) {
             throw error
-        } catch (e: Exception) {
-            logcat(LogPriority.WARN, e) { "Corrupt Aidoku series glossary; starting fresh" }
-            AidokuGlossary()
         }
     }
 
@@ -249,6 +280,7 @@ internal class AidokuSeriesGlossaryStore(
     companion object {
         const val DIR_NAME = "aidoku-glossaries"
         const val MAX_FILE_BYTES = 512 * 1024
+        private const val MAX_PRUNE_ATTEMPTS = 8
         private val JSON_CODEC = Json {
             ignoreUnknownKeys = true
             encodeDefaults = false

@@ -18,18 +18,32 @@ class SecurityRound9WorkflowTest {
     private val anyUse = Regex("""uses:\s+(\S+)""")
 
     private fun workflowDir(): File {
-        var dir = File(System.getProperty("user.dir")).absoluteFile
-        while (dir.parentFile != null && !File(dir, ".github/workflows").isDirectory) {
-            dir = dir.parentFile
-        }
-        return File(dir, ".github/workflows")
+        val cwd = File(System.getProperty("user.dir") ?: error("user.dir unavailable")).absoluteFile
+        return requireNotNull(
+            generateSequence(cwd) { it.parentFile }
+                .flatMap { dir ->
+                    sequenceOf(File(dir, ".github/workflows"), File(dir, "Yakuyomi/.github/workflows"))
+                }
+                .firstOrNull { it.isDirectory },
+        ) { "Missing .github/workflows walking up from $cwd" }
+    }
+
+    private fun appRepoRoot(): File = requireNotNull(workflowDir().parentFile?.parentFile) {
+        "Missing repository root for ${workflowDir()}"
+    }
+
+    private fun engineWorkflowsOrNull(): File? {
+        val engineRoot = File(appRepoRoot(), "yakuyomi-engine")
+        val workflows = File(engineRoot, ".github/workflows")
+        if (workflows.isDirectory) return workflows
+        check(!engineRoot.isDirectory) { "Missing engine workflows directory: $workflows" }
+        return null
     }
 
     @Test
     fun `every workflow action reference is pinned to a 40-hex commit sha`() {
         val yakuyomiWorkflows = workflowDir()
-        val engineWorkflows = File(yakuyomiWorkflows.parentFile.parentFile, "yakuyomi-engine/.github/workflows")
-        val dirs = listOf(yakuyomiWorkflows, engineWorkflows).filter { it.isDirectory }
+        val dirs = listOfNotNull(yakuyomiWorkflows, engineWorkflowsOrNull())
         val workflows = dirs.flatMap { dir ->
             dir.listFiles { file -> file.name.endsWith(".yml") }.orEmpty().toList()
         }
@@ -71,9 +85,10 @@ class SecurityRound9WorkflowTest {
     @Test
     fun `app and engine ci workflows scope permissions and restrict self-hosted dispatch to main`() {
         val appCi = File(workflowDir(), "ci.yml")
-        val engineCi = File(workflowDir().parentFile.parentFile, "yakuyomi-engine/.github/workflows/ci.yml")
-        val targets = listOf(appCi, engineCi).filter { it.isFile }
-        targets.isNotEmpty() shouldBe true
+        appCi.isFile shouldBe true
+        val engineCi = engineWorkflowsOrNull()?.let { File(it, "ci.yml") }
+        if (engineCi != null) engineCi.isFile shouldBe true
+        val targets = listOfNotNull(appCi, engineCi)
         for (workflow in targets) {
             val text = workflow.readText().replace("\r\n", "\n")
             text.substringBefore("\njobs:") shouldContain "permissions: {}"

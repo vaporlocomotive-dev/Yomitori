@@ -61,25 +61,21 @@ object EngineConfigMapping {
         val fallbackConfig = if (prefs.fallbackEnabled.get()) {
             val fbProviderRaw = prefs.fallbackProvider.get()
             val fbModelRaw = prefs.fallbackModel.get()
-            if (fbProviderRaw.isNotBlank() || fbModelRaw.isNotBlank()) {
-                val fbPreset = LlmProviders.byId(fbProviderRaw.ifBlank { preset.id })
-                val fbProtocol = prefs.fallbackApiProtocol.get().ifBlank { "chat_completions" }
-                val fbRawBase = prefs.fallbackApiBase.get().ifBlank {
-                    if (fbPreset.id == preset.id) prefs.apiBase.get() else ""
-                }
-                val fbChatUrl = LlmProviders.endpointUrlOf(fbPreset, fbRawBase, fbProtocol)
-                FallbackTranslatorConfig(
-                    provider = fbPreset.id,
-                    model = fbModelRaw.ifBlank { fbPreset.defaultModel },
-                    apiBase = fbChatUrl,
-                    temperature = temperature,
-                    thinking = prefs.thinking.get(),
-                    retryCount = prefs.fallbackRetryCount.get().coerceAtLeast(0),
-                    apiProtocol = fbProtocol,
-                )
-            } else {
-                null
+            val fbPreset = LlmProviders.byId(fbProviderRaw.ifBlank { preset.id })
+            val fbProtocol = prefs.fallbackApiProtocol.get().ifBlank { "chat_completions" }
+            val fbRawBase = prefs.fallbackApiBase.get().ifBlank {
+                if (fbPreset.id == preset.id) prefs.apiBase.get() else ""
             }
+            val fbChatUrl = LlmProviders.endpointUrlOf(fbPreset, fbRawBase, fbProtocol)
+            FallbackTranslatorConfig(
+                provider = fbPreset.id,
+                model = fbModelRaw.ifBlank { fbPreset.defaultModel },
+                apiBase = fbChatUrl,
+                temperature = temperature,
+                thinking = prefs.thinking.get(),
+                retryCount = prefs.fallbackRetryCount.get().coerceAtLeast(0),
+                apiProtocol = fbProtocol,
+            )
         } else {
             null
         }

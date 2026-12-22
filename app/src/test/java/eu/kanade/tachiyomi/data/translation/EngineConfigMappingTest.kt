@@ -50,6 +50,23 @@ class EngineConfigMappingTest {
     private val methods = listOf("auto_whole", "boxfill", "auto_tile", "")
 
     @Test
+    fun `fallback enabled with blank provider and model uses the effective primary preset defaults`() {
+        val p = prefs {
+            provider.set("custom")
+            apiBase.set("http://10.0.0.1:8080/v1")
+            model.set("primary-model")
+            fallbackEnabled.set(true)
+            fallbackProvider.set("")
+            fallbackModel.set("")
+        }
+        val translator = EngineConfigMapping.buildEngineConfig(p, "auto_whole").translator
+        val fallback = translator.fallback ?: error("expected active fallback")
+        fallback.provider shouldBe "custom"
+        fallback.model shouldBe li.joye.yakuyomi.engine.LlmProviders.byId("custom").defaultModel
+        fallback.apiBase shouldBe translator.apiBase
+    }
+
+    @Test
     fun `reader and queue mappings enable the validated horizontal OCR context policy`() {
         val preferences = prefs()
         for (method in methods) {

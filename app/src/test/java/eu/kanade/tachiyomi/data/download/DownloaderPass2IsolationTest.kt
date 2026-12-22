@@ -385,6 +385,39 @@ class DownloaderPass2IsolationTest {
         }
 
     @Test
+    fun `removing queued chapters does not clear explicit stop suppression`() = runBlocking {
+        val sourceA = mockk<HttpSource>(relaxed = true) {
+            every { id } returns 1L
+            every { name } returns "Source A"
+        }
+        val mangaA = Manga.create().copy(id = 10L, source = 1L, title = "Manga A")
+        val chapter = Chapter.create().copy(id = 101L, mangaId = 10L, name = "Ch 1", url = "/a/1")
+        val provider = mockProvider {
+            every { findReadableDownloadedChapterDir(any(), any(), any(), any(), any()) } returns null
+        }
+        val downloader = newDownloader(sources = mapOf(1L to sourceA), provider = provider)
+        downloader.awaitInitialization()
+        downloader.queueChapters(mangaA, listOf(chapter), autoStart = false)
+
+        val dispatch = PendingTranslationDispatch(trackDownloadCancellation = true)
+        var pending = false
+        dispatch.mark(chapter.id) { pending = true }
+        dispatch.cancel(chapter.id, hasPending = { pending }) { pending = false }
+
+        downloader.removeFromQueue(listOf(chapter))
+
+        var invoked = false
+        assertEquals(
+            PendingTranslationDispatch.Outcome.SUPPRESSED_BY_STOP,
+            dispatch.onDownloadedOutcome(chapter.id) {
+                invoked = true
+                true
+            },
+        )
+        assertFalse(invoked)
+    }
+
+    @Test
     fun `cold-start retryAllFailedDownloads while initialization pending schedules retryErrors true`() = runBlocking {
         val isInitialized = MutableStateFlow(false)
         val provider = mockProvider()

@@ -243,14 +243,14 @@ internal class AidokuHostStore(
     }
 
     fun cancelActiveCalls() {
-        synchronized(requestTimestampsMs) {
+        val snapshot = synchronized(requestTimestampsMs) {
             cancelEpoch++
             (requestTimestampsMs as Object).notifyAll()
+            activeCalls.toList().also { activeCalls.clear() }
         }
-        for (call in activeCalls) {
+        for (call in snapshot) {
             runCatching { call.cancel() }
         }
-        activeCalls.clear()
     }
 
     fun readBytesForBuffer(item: AidokuStoreItem): ByteArray? {
@@ -357,7 +357,10 @@ internal class AidokuHostStore(
         try {
             awaitRateLimitSlot(entryEpoch)
             val call = effectiveClient.newCall(reqBuilder.build())
-            activeCalls.add(call)
+            synchronized(requestTimestampsMs) {
+                if (cancelEpoch != entryEpoch) throw InterruptedException("Aidoku HTTP request cancelled")
+                activeCalls.add(call)
+            }
             try {
                 call.execute().use { resp ->
                     val body = resp.body

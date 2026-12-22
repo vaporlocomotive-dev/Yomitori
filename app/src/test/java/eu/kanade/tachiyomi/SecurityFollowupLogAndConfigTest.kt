@@ -135,7 +135,7 @@ class SecurityFollowupLogAndConfigTest {
     }
 
     private fun findYakuyomiFile(relativePath: String): File {
-        val cwd = File(System.getProperty("user.dir")).canonicalFile
+        val cwd = File(System.getProperty("user.dir") ?: error("user.dir unavailable")).canonicalFile
         return generateSequence(cwd) { it.parentFile }
             .flatMap { dir -> sequenceOf(File(dir, relativePath), File(dir, "Yakuyomi/$relativePath")) }
             .first { it.isFile }

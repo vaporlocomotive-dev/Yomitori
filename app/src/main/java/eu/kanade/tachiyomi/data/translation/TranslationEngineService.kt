@@ -383,7 +383,11 @@ class TranslationEngineService(private val context: Context) {
         }
         val useAidokuGlossary = translationPreferences.aidokuProtocol.get()
         return executePage(src, methodRaw, "translateStoredPage", key, chapterSetup) { engine, options ->
-            val context = engine.translationContext(options)
+            val context = if (engine is Pipeline) {
+                engine.contextForOptions(options, readingDirection)
+            } else {
+                engine.translationContext(options)
+            }
             if (context == null) {
                 if (options.isEmpty()) {
                     PageRequest.Rejected(

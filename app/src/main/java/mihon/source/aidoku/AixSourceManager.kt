@@ -246,6 +246,7 @@ class AixSourceManager internal constructor(
                 targetBackupDir = backup
             }
 
+            File(stagingDir, INSTALLED_SHA_FILE).writeText(extracted.sha256, Charsets.UTF_8)
             if (!stagingDir.renameTo(destDir)) {
                 throw IOException("Failed to activate staged package directory")
             }
@@ -290,28 +291,45 @@ class AixSourceManager internal constructor(
                 runCatching { sourcesById.remove(id)?.close() }
                 iconCache.remove(id)
             }
-            if (stagedMoved) {
-                runCatching { targetDir?.deleteRecursively() }
-            }
-            if (targetBackupDir != null && targetDir != null && !targetDir.exists()) {
-                runCatching { targetBackupDir.renameTo(targetDir) }
-            }
-            if (previousRecord != null && targetDir != null && targetDir.exists()) {
-                runCatching {
-                    if (registryWritten) {
-                        writeRegistryAtomic(previousRegistry.entries, previousRegistry.seededBundled)
+            val target = targetDir
+            if (stagedMoved && target != null && target.exists()) {
+                if (!target.deleteRecursively()) {
+                    val displaced = File(rootDir, "staging_failed_${System.nanoTime()}")
+                    if (target.renameTo(displaced)) {
+                        displaced.deleteRecursively()
                     }
-                    val restored = AixArchiveExtractor.loadFromDirectory(targetDir, previousRecord.sha256)
-                    val pkg = toInstalledPackage(restored, targetDir, previousRecord.installedAt)
-                    sourcesById[pkg.sourceId] = createHttpSource(pkg)
-                    publishFlowsLocked()
                 }
-            } else {
-                if (registryWritten) {
-                    runCatching { writeRegistryAtomic(previousRegistry.entries, previousRegistry.seededBundled) }
-                }
-                publishFlowsLocked()
             }
+            val backup = targetBackupDir
+            if (backup != null && target != null) {
+                if (target.exists() && !target.deleteRecursively()) {
+                    val displaced = File(rootDir, "staging_displaced_${System.nanoTime()}")
+                    if (target.renameTo(displaced)) {
+                        displaced.deleteRecursively()
+                    }
+                }
+                if (backup.exists() && !target.exists()) {
+                    if (!backup.renameTo(target)) {
+                        logcat(LogPriority.ERROR, t) { "Failed to restore .aix backup during rollback" }
+                    }
+                } else if (backup.exists()) {
+                    logcat(LogPriority.ERROR, t) { "Previous .aix backup retained because target path is occupied" }
+                }
+            }
+            if (registryWritten) {
+                runCatching { writeRegistryAtomic(previousRegistry.entries, previousRegistry.seededBundled) }
+                    .onFailure { err -> logcat(LogPriority.ERROR, err) { "Failed to roll back .aix registry" } }
+            }
+            if (previousRecord != null && target != null) {
+                runCatching {
+                    val restored = AixArchiveExtractor.loadFromDirectory(target, previousRecord.sha256)
+                    val pkg = toInstalledPackage(restored, target, previousRecord.installedAt)
+                    sourcesById[pkg.sourceId] = createHttpSource(pkg)
+                }.onFailure { err ->
+                    logcat(LogPriority.ERROR, err) { "Failed to restore previous .aix package after import failure" }
+                }
+            }
+            publishFlowsLocked()
             throw t
         } finally {
             if (!stagedMoved && stagingDir.exists()) {
@@ -370,8 +388,10 @@ class AixSourceManager internal constructor(
     private fun loadPersistedPackages() {
         synchronized(lock) {
             ensureRootDirs()
+            val registry = readRegistryFile()
+            reconcileInterruptedUpgradeBackups(registry.entries)
             cleanupStrayStagingDirs()
-            val records = readRegistryFile().entries
+            val records = registry.entries
             for (entry in records) {
                 val pkgDir = resolveSafePackageDir(entry.dirName)
                 if (pkgDir == null || !pkgDir.isDirectory) {
@@ -508,13 +528,64 @@ class AixSourceManager internal constructor(
         }
     }
 
+    private fun reconcileInterruptedUpgradeBackups(records: List<RegistryEntry>) {
+        val byId = records.associateBy { it.sourceId }
+        val backups = rootDir.listFiles()
+            ?.filter { it.isDirectory && BACKUP_DIR_REGEX.matches(it.name) }
+            ?: return
+        val groups = backups.groupBy { BACKUP_DIR_REGEX.matchEntire(it.name)?.groupValues?.get(1)?.toLongOrNull() }
+        for ((sourceId, dirs) in groups) {
+            val entry = sourceId?.let { byId[it] }
+            if (entry == null) {
+                dirs.forEach { it.deleteRecursively() }
+                continue
+            }
+            val destDir = resolveSafePackageDir(entry.dirName)
+            if (destDir == null) continue
+            val destValid = isDirectoryForRegistryEntry(destDir, entry)
+            if (destValid) {
+                dirs.forEach { it.deleteRecursively() }
+                continue
+            }
+            var restored = false
+            for (backup in dirs.sortedByDescending { it.lastModified() }) {
+                if (!backup.isDirectory) continue
+                if (!isDirectoryForRegistryEntry(backup, entry)) continue
+                if (destDir.exists()) {
+                    val displaced = File(rootDir, "staging_displaced_${System.nanoTime()}")
+                    if (!destDir.renameTo(displaced)) {
+                        if (!destDir.deleteRecursively()) continue
+                    } else {
+                        displaced.deleteRecursively()
+                    }
+                }
+                if (backup.renameTo(destDir)) {
+                    restored = true
+                    break
+                }
+            }
+            if (restored) {
+                dirs.forEach { if (it.exists()) it.deleteRecursively() }
+            }
+        }
+    }
+
+    private fun isDirectoryForRegistryEntry(dir: File, entry: RegistryEntry): Boolean {
+        if (!dir.isDirectory) return false
+        val installedSha = File(dir, INSTALLED_SHA_FILE).takeIf { it.isFile }?.let { file ->
+            runCatching { file.readText(Charsets.UTF_8).trim() }.getOrNull()
+        }
+        if (installedSha != null && installedSha != entry.sha256) return false
+        return runCatching { AixArchiveExtractor.loadFromDirectory(dir, entry.sha256) }.isSuccess
+    }
+
     private fun cleanupStrayStagingDirs() {
         rootDir.listFiles()?.forEach { child ->
             if (child.isDirectory &&
                 (
                     child.name.startsWith(
                         "staging_",
-                    ) || child.name.startsWith("bak_") || child.name.startsWith("inspect_")
+                    ) || child.name.startsWith("inspect_")
                     )
             ) {
                 child.deleteRecursively()
@@ -594,7 +665,9 @@ class AixSourceManager internal constructor(
 
     companion object {
         private const val REGISTRY_FILE = "registry.json"
+        internal const val INSTALLED_SHA_FILE = "installed.sha256"
         private val SAFE_PKG_DIR_REGEX = Regex("^pkg_-?[0-9]+$")
+        private val BACKUP_DIR_REGEX = Regex("^bak_(-?[0-9]+)_[0-9]+$")
 
         internal fun openFileInputStreamNoFollow(rawPath: String?): InputStream {
             val pathStr = rawPath?.takeIf { it.isNotBlank() && '\u0000' !in it }

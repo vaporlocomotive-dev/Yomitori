@@ -40,13 +40,16 @@ import eu.kanade.tachiyomi.data.download.model.DownloadFailure
 import eu.kanade.tachiyomi.data.nightread.NightPages
 import eu.kanade.tachiyomi.data.track.EnhancedTracker
 import eu.kanade.tachiyomi.data.track.TrackerManager
+import eu.kanade.tachiyomi.data.translation.BatchChapterTranslateFeedback
 import eu.kanade.tachiyomi.data.translation.GlossarySummary
 import eu.kanade.tachiyomi.data.translation.MangaTranslationGlossaryStore
 import eu.kanade.tachiyomi.data.translation.PageTranslator
+import eu.kanade.tachiyomi.data.translation.PendingTranslationDispatch
 import eu.kanade.tachiyomi.data.translation.TranslationCache
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.data.translation.TranslationManager
+import eu.kanade.tachiyomi.data.translation.batchChapterTranslateFeedback
 import eu.kanade.tachiyomi.data.translation.isLocalEpubChapter
 import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
@@ -1032,11 +1035,10 @@ class MangaViewModel(
             return
         }
         viewModelScope.launchIO {
-            if (plan.retryReRenderIds.isNotEmpty()) {
-                translationManager.retry(plan.retryReRenderIds, TranslationItem.Kind.RERENDER)
-            }
             var actuallyDownloading = 0
             var reconciledTranslated = 0
+            var retriedReRender = 0
+            var retriedTranslate = 0
             if (plan.requiresTranslationEngine) {
                 if (TranslationEngineConfig.isProviderBaseMissing(translationPreferences)) {
                     snackbarHostState.showSnackbar(
@@ -1056,8 +1058,13 @@ class MangaViewModel(
                     )
                     return@launchIO
                 }
+            }
+            if (plan.retryReRenderIds.isNotEmpty()) {
+                retriedReRender = translationManager.retry(plan.retryReRenderIds, TranslationItem.Kind.RERENDER)
+            }
+            if (plan.requiresTranslationEngine) {
                 if (plan.retryTranslateIds.isNotEmpty()) {
-                    translationManager.retry(plan.retryTranslateIds, TranslationItem.Kind.TRANSLATE)
+                    retriedTranslate = translationManager.retry(plan.retryTranslateIds, TranslationItem.Kind.TRANSLATE)
                 }
                 if (plan.immediateTranslateChapters.isNotEmpty()) {
                     translationManager.translate(manga, plan.immediateTranslateChapters)
@@ -1090,9 +1097,11 @@ class MangaViewModel(
                         when {
                             published -> {
                                 if (translationManager.isPendingBatchTranslate(chapter.id)) {
-                                    translationManager.onDownloadedForTranslationOutcome(manga, chapter)
+                                    val outcome = translationManager.onDownloadedForTranslationOutcome(manga, chapter)
+                                    if (outcome == PendingTranslationDispatch.Outcome.ENQUEUED) {
+                                        reconciledTranslated++
+                                    }
                                 }
-                                reconciledTranslated++
                             }
                             queued != null && translationManager.isPendingBatchTranslate(chapter.id) -> {
                                 actuallyDownloading++
@@ -1104,26 +1113,46 @@ class MangaViewModel(
                     }
                 }
             }
-            val queued = plan.retryReRenderIds.size +
-                plan.retryTranslateIds.size +
+            val queued = retriedReRender +
+                retriedTranslate +
                 plan.immediateTranslateChapters.size +
                 actuallyDownloading +
                 reconciledTranslated
-            val message = when {
-                queued == 0 -> context.stringResource(MR.strings.batch_translate_none_eligible)
-                actuallyDownloading > 0 -> context.pluralStringResource(
+            val message = when (
+                batchChapterTranslateFeedback(
+                    queued = queued,
+                    actuallyDownloading = actuallyDownloading,
+                    retriedReRender = retriedReRender,
+                    retriedTranslate = retriedTranslate,
+                    immediateTranslateCount = plan.immediateTranslateChapters.size,
+                    reconciledTranslated = reconciledTranslated,
+                )
+            ) {
+                BatchChapterTranslateFeedback.NONE_ELIGIBLE ->
+                    context.stringResource(MR.strings.batch_translate_none_eligible)
+                BatchChapterTranslateFeedback.RE_RENDER_QUEUED -> context.pluralStringResource(
+                    MR.plurals.batch_rerender_queued,
+                    queued,
+                    queued,
+                )
+                BatchChapterTranslateFeedback.TRANSLATE_QUEUED_WITH_DOWNLOAD -> context.pluralStringResource(
                     MR.plurals.batch_translate_queued_with_download,
                     queued,
                     queued,
                     actuallyDownloading,
                 )
-                else -> context.pluralStringResource(
+                BatchChapterTranslateFeedback.TRANSLATE_QUEUED -> context.pluralStringResource(
                     MR.plurals.batch_translate_queued,
                     queued,
                     queued,
                 )
             }
-            snackbarHostState.showSnackbar(message)
+            val displayedMessage = if (plan.skippedEpubCount > 0) {
+                message + "\n" + context.stringResource(MR.strings.translation_epub_unsupported)
+            } else {
+                message
+            }
+            snackbarHostState.showSnackbar(displayedMessage)
         }
     }
 

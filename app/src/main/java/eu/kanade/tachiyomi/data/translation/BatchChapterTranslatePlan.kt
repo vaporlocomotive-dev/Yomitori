@@ -33,6 +33,31 @@ internal data class BatchChapterTranslatePlan(
             newDownloadChapters.isNotEmpty()
 }
 
+internal enum class BatchChapterTranslateFeedback {
+    NONE_ELIGIBLE,
+    RE_RENDER_QUEUED,
+    TRANSLATE_QUEUED_WITH_DOWNLOAD,
+    TRANSLATE_QUEUED,
+}
+
+internal fun batchChapterTranslateFeedback(
+    queued: Int,
+    actuallyDownloading: Int,
+    retriedReRender: Int,
+    retriedTranslate: Int,
+    immediateTranslateCount: Int,
+    reconciledTranslated: Int,
+): BatchChapterTranslateFeedback = when {
+    queued <= 0 -> BatchChapterTranslateFeedback.NONE_ELIGIBLE
+    actuallyDownloading == 0 &&
+        retriedTranslate == 0 &&
+        immediateTranslateCount == 0 &&
+        reconciledTranslated == 0 &&
+        retriedReRender > 0 -> BatchChapterTranslateFeedback.RE_RENDER_QUEUED
+    actuallyDownloading > 0 -> BatchChapterTranslateFeedback.TRANSLATE_QUEUED_WITH_DOWNLOAD
+    else -> BatchChapterTranslateFeedback.TRANSLATE_QUEUED
+}
+
 internal fun isLocalEpubChapter(isLocal: Boolean, chapterUrl: String): Boolean =
     isLocal && chapterUrl.substringAfterLast('.', "").equals("epub", ignoreCase = true)
 

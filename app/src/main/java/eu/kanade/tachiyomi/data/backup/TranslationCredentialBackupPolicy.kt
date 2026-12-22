@@ -49,7 +49,15 @@ internal object TranslationCredentialBackupPolicy {
             it.key == "translation_provider" && it.value is StringPreferenceValue &&
                 it.value.value.trim() != currentProvider
         }
-        val changesDestination = changesPrimaryEndpoint || changesFallbackEndpoint || changesProvider
+        val currentFallbackProvider = store.getString("translation_fallback_provider", "").get().trim()
+        val changesFallbackProvider = preferences.any {
+            it.key == "translation_fallback_provider" && it.value is StringPreferenceValue &&
+                it.value.value.trim() != currentFallbackProvider
+        }
+        val changesDestination = changesPrimaryEndpoint ||
+            changesFallbackEndpoint ||
+            changesProvider ||
+            changesFallbackProvider
         if (changesPrimaryEndpoint) {
             // A restored primary endpoint must not receive credentials previously entrusted to another server.
             // Check every entry: restore applies duplicates in order, exposing intermediate endpoints.

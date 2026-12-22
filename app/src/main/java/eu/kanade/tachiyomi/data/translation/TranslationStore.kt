@@ -32,6 +32,7 @@ class TranslationStore(
 ) {
 
     private val preferences = context.getSharedPreferences("active_translations", Context.MODE_PRIVATE)
+    private val prefsLock = Any()
 
     /** Wait for pending apply() writes before an unrecoverable error can terminate the process. */
     internal fun flushPendingWrites() {
@@ -43,7 +44,10 @@ class TranslationStore(
      * 暫停旗標存非數字 key（[KEY_PAUSED]＝翻譯／重繪 pool、[KEY_PAUSED_NIGHT]＝夜讀 pool）；還原讀佇列時以
      * `as? String` 過濾掉、不會被當成佇列項。
      */
-    fun save(items: List<Saved>, paused: Boolean, nightPaused: Boolean, marks: PendingMarks = PendingMarks()) {
+    fun save(items: List<Saved>, paused: Boolean, nightPaused: Boolean, marks: PendingMarks = PendingMarks()) =
+        synchronized(prefsLock) { saveLocked(items, paused, nightPaused, marks) }
+
+    private fun saveLocked(items: List<Saved>, paused: Boolean, nightPaused: Boolean, marks: PendingMarks) {
         val encodedItems = items.mapIndexed { index, it ->
             val obj = TranslationObject(
                 it.mangaId,
@@ -159,6 +163,30 @@ class TranslationStore(
         val night: Map<Long, Long> = emptyMap(),
         val batchTranslate: Map<Long, Long> = emptyMap(),
     )
+
+    enum class PendingMarkKind { TRANSLATE, NIGHT, BATCH_TRANSLATE }
+
+    private fun markKey(kind: PendingMarkKind): String = when (kind) {
+        PendingMarkKind.TRANSLATE -> KEY_PENDING_TRANSLATE
+        PendingMarkKind.NIGHT -> KEY_PENDING_NIGHT
+        PendingMarkKind.BATCH_TRANSLATE -> KEY_PENDING_BATCH_TRANSLATE
+    }
+
+    fun hasPendingMark(kind: PendingMarkKind, chapterId: Long): Boolean = synchronized(prefsLock) {
+        val raw = preferences.getStringSet(markKey(kind), null) ?: return@synchronized false
+        raw.any { it.substringBefore(':').toLongOrNull() == chapterId }
+    }
+
+    /** Persistently removes one pending mark before or after restore without rewriting the queue snapshot. */
+    fun removePendingMark(kind: PendingMarkKind, chapterId: Long) = synchronized(prefsLock) {
+        val key = markKey(kind)
+        val raw = preferences.getStringSet(key, null) ?: return@synchronized
+        val filtered = raw.filterTo(HashSet()) { it.substringBefore(':').toLongOrNull() != chapterId }
+        if (filtered.size == raw.size) return@synchronized
+        val editor = preferences.edit()
+        if (filtered.isEmpty()) editor.remove(key) else editor.putStringSet(key, filtered)
+        check(editor.commit()) { "Unable to persist pending mark removal" }
+    }
 
     private fun deserialize(string: String): TranslationObject? =
         try {

@@ -186,6 +186,25 @@ class TranslationStoreNoopTest {
     }
 
     @Test
+    fun `pre-restore pending mark removal reports presence and persists remaining ids`() {
+        val fixture = Fixture(
+            emptyQueueSnapshot() + (
+                "pending_batch_translate" to setOf("21:1000", "22:2000")
+                ),
+        )
+        fixture.store.hasPendingMark(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, 21L) shouldBe true
+        fixture.store.hasPendingMark(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, 23L) shouldBe false
+
+        fixture.store.removePendingMark(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, 21L)
+        fixture.written["pending_batch_translate"] shouldBe setOf("22:2000")
+
+        fixture.useWrittenSnapshot()
+        fixture.store.removePendingMark(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, 22L)
+        ("pending_batch_translate" in fixture.written) shouldBe true
+        fixture.written["pending_batch_translate"] shouldBe null
+    }
+
+    @Test
     fun `fatal flush preserves a failed commit`() {
         val fixture = Fixture(emptyQueueSnapshot(), commitSucceeds = false)
         fixture.store.save(emptyList(), paused = false, nightPaused = false)
@@ -224,7 +243,14 @@ class TranslationStoreNoopTest {
             val context = mockk<Context>()
             every { context.getSharedPreferences("active_translations", Context.MODE_PRIVATE) } returns preferences
             every { preferences.all } answers { stored.toMutableMap() }
+            every { preferences.getStringSet(any(), any()) } answers {
+                stored[firstArg<String>()] as? Set<String>
+            }
             every { preferences.edit() } returns editor
+            every { editor.remove(any()) } answers {
+                written[firstArg<String>()] = null
+                editor
+            }
             every { editor.clear() } returns editor
             every { editor.putBoolean(any(), any()) } answers {
                 written[firstArg<String>()] = secondArg<Boolean>()

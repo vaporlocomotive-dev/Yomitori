@@ -481,9 +481,7 @@ class Downloader internal constructor(
         isPaused = false
         userPaused = false
 
-        val removedIds = _queueState.value.map { it.chapter.id }
         internalClearQueue()
-        PendingTranslationDispatch.clearStoppedForDownloadCancellation(removedIds)
         notifier.dismissProgress()
     }
 
@@ -1603,7 +1601,6 @@ class Downloader internal constructor(
         store.removeChapterIds(chapterIds)
         _queueState.value = current.filterNot { it.chapter.id in chapterIds }
         resetRemovedDownloadStatuses(removed)
-        PendingTranslationDispatch.clearStoppedForDownloadCancellation(chapterIds)
     }
 
     @Synchronized
@@ -1615,7 +1612,6 @@ class Downloader internal constructor(
         store.removeMangaId(manga.id)
         _queueState.value = current.filterNot { it.manga.id == manga.id }
         resetRemovedDownloadStatuses(removed)
-        PendingTranslationDispatch.clearStoppedForDownloadCancellation(removed.map { it.chapter.id })
     }
 
     @Synchronized

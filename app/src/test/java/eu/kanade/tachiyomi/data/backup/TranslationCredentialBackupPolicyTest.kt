@@ -160,6 +160,30 @@ class TranslationCredentialBackupPolicyTest {
     }
 
     @Test
+    fun `changing fallback provider disables automatic OCR translation and clears privacy ack`() {
+        val store = MutableStringPreferenceStore()
+        store.getString("translation_provider", "custom").set("custom")
+        store.getString("translation_fallback_provider", "").set("")
+        store.getBoolean("translation_privacy_ack").set(true)
+        store.getBoolean("translation_enabled").set(true)
+        store.getBoolean("translation_live").set(true)
+
+        val backup = listOf(
+            BackupPreference("translation_fallback_provider", StringPreferenceValue("openai")),
+            BackupPreference("translation_privacy_ack", BooleanPreferenceValue(true)),
+            BackupPreference("translation_enabled", BooleanPreferenceValue(true)),
+            BackupPreference("translation_live", BooleanPreferenceValue(true)),
+            BackupPreference("translation_model", StringPreferenceValue("restored-model")),
+        )
+
+        val restored = TranslationCredentialBackupPolicy.prepareRestore(backup, store)
+        restored.map { it.key } shouldBe listOf("translation_fallback_provider", "translation_model")
+        store.getBoolean("translation_privacy_ack").isSet() shouldBe false
+        store.getBoolean("translation_enabled").isSet() shouldBe false
+        store.getBoolean("translation_live").isSet() shouldBe false
+    }
+
+    @Test
     fun `changing provider disables automatic OCR translation and clears privacy ack`() {
         val store = MutableStringPreferenceStore()
         store.getString("translation_provider", "custom").set("deepseek")
