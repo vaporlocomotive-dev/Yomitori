@@ -287,7 +287,12 @@ class AidokuV2NativePipelineTest {
                     check(resumed is PageResult.Translated) { "Expected Translated on resumePage, got $resumed" }
                     try {
                         assertEquals("Expected exactly 1 HTTP request on resumePage", 1, server.receipts.get())
-                        val resumedPayload = JSONArray(server.requests.single())
+                        val rawResumedReq = server.requests.single().trim()
+                        val resumedPayload = if (rawResumedReq.startsWith("{")) {
+                            org.json.JSONObject(rawResumedReq).getJSONArray("segments")
+                        } else {
+                            JSONArray(rawResumedReq)
+                        }
                         assertEquals(
                             "Partial resume must never re-request already translated region 0",
                             expectedRemainingCount,

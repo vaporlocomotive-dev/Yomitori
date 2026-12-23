@@ -303,7 +303,7 @@ class TranslationManager(private val context: Context) {
             if (pre) clearedPendingTranslateBeforeRestore.add(chapterId)
             pre to (pendingTranslate.remove(chapterId) != null)
         }
-        if (beforeRestore) translationStore.removePendingMark(TranslationStore.PendingMarkKind.TRANSLATE, chapterId)
+        if (beforeRestore) removePendingMarkOutsideLock(TranslationStore.PendingMarkKind.TRANSLATE, chapterId)
         if (removed) persist()
     }
 
@@ -331,7 +331,7 @@ class TranslationManager(private val context: Context) {
             pre to (pendingBatchTranslate.remove(chapterId) != null)
         }
         if (beforeRestore) {
-            translationStore.removePendingMark(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, chapterId)
+            removePendingMarkOutsideLock(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, chapterId)
         }
         if (removed) persist()
     }
@@ -438,11 +438,39 @@ class TranslationManager(private val context: Context) {
             pre to (pendingNight.remove(chapterId) != null)
         }
         if (beforeRestore) {
-            translationStore.removePendingMark(TranslationStore.PendingMarkKind.NIGHT, chapterId)
+            removePendingMarkOutsideLock(TranslationStore.PendingMarkKind.NIGHT, chapterId)
         }
         if (!removed) return
         TraceLog.log("queue", "night request dropped c=$chapterId: $why")
         persist()
+    }
+
+    /**
+     * 在 [persistLock] 下重檢狀態後移除尚未還原的持久化待處理標記（鎖序永遠為 `persistLock -> lock`，且不持 [lock] 做磁碟 I/O）：
+     * 若同時有重新標記或 `restoreAsync()`/`persist()` 已完成，則跳過過期刪除。
+     */
+    private fun removePendingMarkOutsideLock(kind: TranslationStore.PendingMarkKind, chapterId: Long) {
+        synchronized(persistLock) {
+            val stillCleared = synchronized(lock) {
+                when (kind) {
+                    TranslationStore.PendingMarkKind.TRANSLATE ->
+                        !restored &&
+                            chapterId in clearedPendingTranslateBeforeRestore &&
+                            chapterId !in pendingTranslate
+                    TranslationStore.PendingMarkKind.BATCH_TRANSLATE ->
+                        !restored &&
+                            chapterId in clearedPendingBatchTranslateBeforeRestore &&
+                            chapterId !in pendingBatchTranslate
+                    TranslationStore.PendingMarkKind.NIGHT ->
+                        !restored &&
+                            chapterId in clearedPendingNightBeforeRestore &&
+                            chapterId !in pendingNight
+                }
+            }
+            if (stillCleared) {
+                translationStore.removePendingMark(kind, chapterId)
+            }
+        }
     }
 
     /**
@@ -1545,7 +1573,7 @@ class TranslationManager(private val context: Context) {
 
     private fun cancelWhere(chapterIds: List<Long>, match: (Entry) -> Boolean) {
         val ids = chapterIds.toHashSet()
-        val removed = synchronized(lock) {
+        val (removed, removedNightBeforeRestore) = synchronized(lock) {
             val hit: (Entry) -> Boolean = { it.chapter.id in ids && match(it) }
             // 正在跑的項被取消 → 它那條消費者的逐頁迴圈下一頁停下、移除
             listOfNotNull(activeTranslateRun, activeNightRun).forEach { (entry, _) ->
@@ -1554,8 +1582,11 @@ class TranslationManager(private val context: Context) {
             val removed = entries.filter(hit)
             entries.removeAll(hit)
             pruneOrphanPausedKeysLocked() // 單章取消把某組刪空 → 那組的整本暫停鍵也丟掉
-            dropPendingNightForCancelledLocked(removed)
-            removed
+            val preRestoreNightIds = dropPendingNightForCancelledLocked(removed)
+            removed to preRestoreNightIds
+        }
+        removedNightBeforeRestore.forEach {
+            removePendingMarkOutsideLock(TranslationStore.PendingMarkKind.NIGHT, it)
         }
         publishPaused()
         publish()
@@ -1566,18 +1597,20 @@ class TranslationManager(private val context: Context) {
 
     /**
      * 使用者取消了某章的夜讀項（單列 ✕、整本取消、清空）：連「下載完要產生夜讀版」標記一起丟，別等翻完又把它排回來。
-     * 在 [lock] 下；呼叫端之後會 [persist]。
+     * 在 [lock] 下；呼叫端在 [lock] 外清掉尚未還原的持久化標記，之後會 [persist]。
      */
-    private fun dropPendingNightForCancelledLocked(removed: List<Entry>) {
+    private fun dropPendingNightForCancelledLocked(removed: List<Entry>): Set<Long> {
+        val preRestoreNightIds = LinkedHashSet<Long>()
         removed.forEach {
             if (it.nightRender) {
                 if (!restored) {
                     clearedPendingNightBeforeRestore.add(it.chapter.id)
-                    translationStore.removePendingMark(TranslationStore.PendingMarkKind.NIGHT, it.chapter.id)
+                    preRestoreNightIds.add(it.chapter.id)
                 }
                 pendingNight.remove(it.chapter.id)
             }
         }
+        return preRestoreNightIds
     }
 
     /**
@@ -1685,7 +1718,7 @@ class TranslationManager(private val context: Context) {
     /** 整本取消（只該 pool 那組）：移除該組所有章（含正在跑的：停它那條在頁邊界後移除）、清其整本暫停旗標。 */
     fun cancelManga(mangaId: Long, night: Boolean) {
         val key = QueuePoolKey(mangaId, night)
-        val removed = synchronized(lock) {
+        val (removed, removedNightBeforeRestore) = synchronized(lock) {
             entries.forEach {
                 val runningThis = it.status == TranslationItem.Status.TRANSLATING && it.poolKey == key
                 if (runningThis) setStop(night, true)
@@ -1694,8 +1727,11 @@ class TranslationManager(private val context: Context) {
             entries.removeAll { it.poolKey == key }
             pausedMangaKeys.remove(key)
             if (!restored) resumedMangaKeysBeforeRestore.add(key)
-            dropPendingNightForCancelledLocked(removed)
-            removed
+            val preRestoreNightIds = dropPendingNightForCancelledLocked(removed)
+            removed to preRestoreNightIds
+        }
+        removedNightBeforeRestore.forEach {
+            removePendingMarkOutsideLock(TranslationStore.PendingMarkKind.NIGHT, it)
         }
         publishPaused()
         publish()
@@ -1818,18 +1854,23 @@ class TranslationManager(private val context: Context) {
 
     /** 清空佇列（含兩條正在跑的章：各自中止後移除）。 */
     fun clearQueue() {
-        synchronized(lock) {
+        val removedNightBeforeRestore = synchronized(lock) {
             entries.forEach { if (it.status == TranslationItem.Status.TRANSLATING) setStop(it.nightRender, true) }
             // 使用者清空整個佇列＝這些章什麼都不要了：在等翻譯的夜讀標記一起丟（還在下載、不在佇列裡的章不受影響）
+            val preRestoreNightIds = LinkedHashSet<Long>()
             entries.forEach {
                 if (!restored) {
                     clearedPendingNightBeforeRestore.add(it.chapter.id)
-                    translationStore.removePendingMark(TranslationStore.PendingMarkKind.NIGHT, it.chapter.id)
+                    preRestoreNightIds.add(it.chapter.id)
                 }
                 pendingNight.remove(it.chapter.id)
             }
             entries.clear()
             pausedMangaKeys.clear() // 組都沒了，整本暫停鍵一起清（殘留會 hold 住下次自動排入的章）
+            preRestoreNightIds
+        }
+        removedNightBeforeRestore.forEach {
+            removePendingMarkOutsideLock(TranslationStore.PendingMarkKind.NIGHT, it)
         }
         publishPaused()
         publish()
