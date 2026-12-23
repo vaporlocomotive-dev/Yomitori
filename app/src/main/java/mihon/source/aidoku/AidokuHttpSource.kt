@@ -701,8 +701,19 @@ internal class AidokuHttpSource(
                 !pageTag.context.isNullOrEmpty() &&
                 requestNoRange.method.equals("GET", ignoreCase = true)
             val headersFingerprint = if (canReuseRawStrip) {
-                reqHeaders.entries.sortedBy { it.key.lowercase(Locale.ROOT) }
-                    .joinToString("\n") { "${it.key.lowercase(Locale.ROOT)}=${it.value}" }
+                val cookieSummary = isolatedCookieJar.loadForRequest(requestNoRange.url)
+                    .sortedWith(compareBy({ it.name }, { it.value }))
+                    .joinToString(";") { "${it.name}=${it.value}" }
+                buildString {
+                    append(
+                        reqHeaders.entries.sortedBy { it.key.lowercase(Locale.ROOT) }
+                            .joinToString("\n") { "${it.key.lowercase(Locale.ROOT)}=${it.value}" },
+                    )
+                    if (cookieSummary.isNotEmpty()) {
+                        append("\n__jar_cookies=")
+                        append(cookieSummary)
+                    }
+                }
             } else {
                 ""
             }
@@ -762,7 +773,10 @@ internal class AidokuHttpSource(
                 }
                 respHeaders = map
                 passthroughResponse = response
-                if (canReuseRawStrip && rawBytes.size <= MAX_CACHED_RAW_PAGE_BYTES) {
+                if (canReuseRawStrip &&
+                    rawBytes.size <= MAX_CACHED_RAW_PAGE_BYTES &&
+                    isRawStripCacheable(response)
+                ) {
                     synchronized(rawPageCacheLock) {
                         lastProcessedRawPage = SoftReference(
                             CachedRawPage(
@@ -816,6 +830,20 @@ internal class AidokuHttpSource(
                 .header("Content-Type", processed.mimeType)
                 .body(processed.bytes.toResponseBody(processedMediaType))
                 .build()
+        }
+
+        private fun isRawStripCacheable(response: Response): Boolean {
+            val cc = response.cacheControl
+            if (cc.noStore || cc.isPrivate) return false
+            for (vary in response.headers("Vary")) {
+                for (token in vary.split(',')) {
+                    val trimmed = token.trim()
+                    if (trimmed.isNotEmpty() && !trimmed.equals("Accept-Encoding", ignoreCase = true)) {
+                        return false
+                    }
+                }
+            }
+            return true
         }
     }
 

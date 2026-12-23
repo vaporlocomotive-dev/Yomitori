@@ -132,16 +132,16 @@ internal class OnlinePageCache(context: Context, private val limits: Limits = Li
                         check(prepared.mkdir())
                         try {
                             val page = File(prepared, "page.$extension")
-                            stage.copyTo(page, overwrite = false)
+                            copyFileSynced(stage, page)
                             val source = File(prepared, SOURCE)
-                            if (!stage.renameTo(source)) stage.copyTo(source, overwrite = false)
+                            if (!stage.renameTo(source)) copyFileSynced(stage, source)
                             val metadata = JSONObject()
                                 .put("version", 1)
                                 .put("identity", identity)
                                 .put("sourceSha256", sourceSha)
                                 .put("sourceBytes", length)
                                 .put("page", page.name)
-                            File(prepared, META).writeText(metadata.toString(), Charsets.UTF_8)
+                            writeTextSynced(File(prepared, META), metadata.toString())
                             check(prepared.renameTo(directory))
                             lease(readEntry(directory)).also { acquired = it }
                         } catch (failure: Throwable) {
@@ -422,6 +422,28 @@ internal class OnlinePageCache(context: Context, private val limits: Limits = Li
             throw e
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun copyFileSynced(src: File, dst: File) {
+        src.inputStream().use { input ->
+            dst.outputStream().use { out ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    out.write(buffer, 0, read)
+                }
+                out.fd.sync()
+            }
+        }
+    }
+
+    private fun writeTextSynced(dst: File, text: String) {
+        dst.outputStream().use { out ->
+            out.write(text.toByteArray(Charsets.UTF_8))
+            out.fd.sync()
         }
     }
 

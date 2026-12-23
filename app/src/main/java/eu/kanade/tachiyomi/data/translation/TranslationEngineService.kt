@@ -436,12 +436,17 @@ class TranslationEngineService(private val context: Context) {
         } else {
             null
         }
+        val pagesBefore = glossary?.currentPages() ?: 0
         val result = run(glossary)
-        if (glossary != null &&
+        val shouldPersist = glossary != null &&
             key != null &&
-            (result is PageResult.Translated || result is PageResult.Partial) &&
-            !glossary.isEmpty()
-        ) {
+            !glossary.isEmpty() &&
+            (
+                result is PageResult.Translated ||
+                    result is PageResult.Partial ||
+                    (result is PageResult.Skipped && glossary.currentPages() > pagesBefore)
+                )
+        if (shouldPersist) {
             try {
                 aidokuGlossaryStore.save(key, glossary)
             } catch (cancelled: CancellationException) {
