@@ -26,6 +26,7 @@ import li.joye.yakuyomi.engine.LlmProviders
 import li.joye.yakuyomi.engine.OcrSelectionDiagnostics
 import li.joye.yakuyomi.engine.PageAnalysis
 import li.joye.yakuyomi.engine.PageResult
+import li.joye.yakuyomi.engine.PageStats
 import li.joye.yakuyomi.engine.Pipeline
 import li.joye.yakuyomi.engine.TranslationEngine
 import li.joye.yakuyomi.engine.TranslationPromptOptions
@@ -605,8 +606,28 @@ class TranslationEngineService(private val context: Context) {
         }
         return StoredPageResult(result, request.contextPayload, request.restarted).also { outcome ->
             if (request.contextPayload != null) diagnosticCapture?.observeStoredResult(outcome)
+            traceStoredPageResult(result)
         }
     }
+
+    // 翻譯路徑的逐頁階段統計：夜讀路徑早已落盤逐頁 stats，stored 路徑此前只有 enter/concurrent 行，
+    // trace 檔裡看不見 OCR/LLM/inpaint 各自耗時與成敗原因。off 時 TraceLog 零開銷。
+    private fun traceStoredPageResult(result: PageResult) {
+        when (result) {
+            is PageResult.Translated -> TraceLog.log("svc", "page.stats done ${statsLine(result.stats)}")
+            is PageResult.Partial -> TraceLog.log("svc", "page.stats partial ${statsLine(result.stats)}")
+            is PageResult.Skipped ->
+                TraceLog.log("svc", "page.stats skipped reason=${result.reason} ${statsLine(result.stats)}")
+
+            is PageResult.Failed -> TraceLog.log("svc", "page.stats failed ${result.reason}")
+        }
+    }
+
+    private fun statsLine(stats: PageStats) =
+        "lines=${stats.lines} regions=${stats.regions} kept=${stats.kept} " +
+            "detect=${stats.detectMs}ms ocr=${stats.ocrMs}ms translate=${stats.translateMs}ms " +
+            "inpaint=${stats.inpaintMs}ms render=${stats.renderMs}ms wall=${stats.wallMs}ms " +
+            "tok=${stats.promptTokens}/${stats.completionTokens}"
 
     /**
      * Preload without translating a page. Ordinary failures are best-effort; cancellation and Error propagate.

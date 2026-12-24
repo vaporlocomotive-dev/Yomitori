@@ -34,6 +34,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -318,6 +319,10 @@ class PageTranslator(private val context: Context) {
         var failureHttpCode: Int? = null
         var failureHttpAmbiguous = false
         var stoppedBeforeAllPages = false
+        // 章內 회로 차단기 상태（stateMutex 보호）：서버 5xx/네트워크 장애로 연속 실패한 페이지 수。
+        // 짧은 다운타임 동안 챕터 전체가 소진돼 .yakuyomi_errors에 쌓이는 것을 막고, 간격을 늘리다가
+        // 서버가 복구되면 성공 한 페이지로 카운터를 리셋한다.
+        var transientFailureStreak = 0
         val errorBatch = registerChapterErrorBatch(chapterDir)
         try {
             coroutineScope {
@@ -325,6 +330,16 @@ class PageTranslator(private val context: Context) {
                     if (stopBeforeNextPage()) {
                         stateMutex.withLock { stoppedBeforeAllPages = true }
                         break
+                    }
+                    val streak = stateMutex.withLock { transientFailureStreak }
+                    val breakerWaitMs = translationCircuitBreakerWaitMs(streak)
+                    if (breakerWaitMs > 0L) {
+                        TraceLog.log("svc", "chapter.circuit-breaker wait=${breakerWaitMs}ms streak=$streak")
+                        delay(breakerWaitMs)
+                        if (stopBeforeNextPage()) {
+                            stateMutex.withLock { stoppedBeforeAllPages = true }
+                            break
+                        }
                     }
                     gate.acquire()
                     launch(Dispatchers.Default) {
@@ -374,6 +389,15 @@ class PageTranslator(private val context: Context) {
                             stateMutex.withLock {
                                 val pageCode = attempt.chapterFailureCode()
                                 failureCode = TranslationFailureCode.merge(failureCode, pageCode)
+                                val madeProgress = attempt.kind == AttemptKind.TRANSLATED ||
+                                    (attempt.kind == AttemptKind.PARTIAL && attempt.committed)
+                                transientFailureStreak = when {
+                                    madeProgress -> 0
+                                    pageCode != null && pageCode in TRANSIENT_SERVER_FAILURES ->
+                                        transientFailureStreak +
+                                            1
+                                    else -> transientFailureStreak
+                                }
                                 if (failureCode == TranslationFailureCode.MULTIPLE) {
                                     failureHttpCode = null
                                     failureHttpAmbiguous = true
@@ -6895,3 +6919,26 @@ data class RegionMaterial(
     /** Excluded OCR regions must retain their original pixels during later re-rendering. */
     val preserveOriginal: Boolean = false,
 )
+
+/**
+ * 章內 회로 차단기（[PageTranslator] 챕터 루프）：연속 서버 장애 후 다음 페이지 시작 간격.
+ *
+ * 실기기 진단(2026-12-25, 메달리스트)에서 번역 서버가 ~13분 다운되자 챕터가 통째로
+ * `translate: HTTP 530` 소진돼 `.yakuyomi_errors.txt`에 쌓이고 큐가 재방문하지 않음을 확인.
+ * 연속 [TRANSIENT_SERVER_FAILURES] 실패 2페이지부터 지수 간격(30s→300s cap)으로 시작을 늦춰
+ * 다운타임 소진을 늦추고, 성공 페이지 한 장이면 카운터를 리셋한다.
+ */
+internal val TRANSIENT_SERVER_FAILURES = setOf(
+    TranslationFailureCode.SERVER_DNS,
+    TranslationFailureCode.SERVER_CONNECTION,
+    TranslationFailureCode.SERVER_TIMEOUT,
+    TranslationFailureCode.SERVER_TLS,
+    TranslationFailureCode.SERVER_HTTP,
+    TranslationFailureCode.SERVER_RATE_LIMIT,
+)
+
+internal fun translationCircuitBreakerWaitMs(streak: Int): Long {
+    if (streak < 2) return 0L
+    val shift = (streak - 2).coerceAtMost(20) // 페이지 수만큼 쉬프트하면 롱 시프트가 겹친다.
+    return minOf(30_000L shl shift, 300_000L)
+}

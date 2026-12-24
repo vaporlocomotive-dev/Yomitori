@@ -333,7 +333,7 @@ class TranslationPreferences(
 
     val apiProtocol = preferenceStore.getString("translation_api_protocol", "chat_completions")
 
-    val retryCount = preferenceStore.getInt("translation_retry_count", 0)
+    val retryCount = preferenceStore.getInt("translation_retry_count", 2)
 
     val fallbackEnabled = preferenceStore.getBoolean("translation_fallback_enabled", false)
 

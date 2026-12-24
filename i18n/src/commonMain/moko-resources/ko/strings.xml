@@ -703,6 +703,8 @@
     <string name="pref_hide_in_library_items">이미 서재에 있는 항목 숨기기</string>
     <string name="action_update_category">카테고리 업데이트</string>
     <string name="split_tall_images">긴 이미지 분할</string>
+    <string name="pref_add_to_library_on_download">다운로드 시 서재에 자동 추가</string>
+    <string name="pref_add_to_library_on_download_summary">챕터를 다운로드하면 해당 작품을 자동으로 서재에 추가합니다</string>
     <string name="overlay_header">오버레이</string>
     <string name="pref_page_rotate">화면에 맞게 넓은 페이지 회전</string>
     <string name="pref_page_rotate_invert">회전된 넓은 페이지의 회전 방향</string>

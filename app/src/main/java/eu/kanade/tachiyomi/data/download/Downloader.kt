@@ -117,6 +117,8 @@ class Downloader internal constructor(
     private val availableStorageSpace: (UniFile) -> Long = DiskUtil::getAvailableStorageSpace,
     private val formatFailure: (DownloadFailure) -> String = { formatDownloadFailure(context, it) },
     private val stopDownloadJob: () -> Unit = { DownloadJob.stop(context) },
+    private val onChapterDownloadedAddToLibrary: suspend (Long) -> Unit =
+        DownloadLibraryAdder.fromInjekt(downloadPreferences, getCategories)::onChapterDownloaded,
 ) {
 
     private val chapterContent = DownloadedChapterContent(context)
@@ -875,6 +877,14 @@ class Downloader internal constructor(
                 }
 
                 download.status = Download.State.DOWNLOADED
+                try {
+                    onChapterDownloadedAddToLibrary(download.manga.id)
+                } catch (error: Throwable) {
+                    if (error is CancellationException || error is Error) throw error
+                    logcat(LogPriority.ERROR, error) {
+                        "Auto-add to library failed for manga ${download.manga.id}"
+                    }
+                }
                 try {
                     if (publishedChapter.isDirectory) DiskUtil.createNoMediaFile(publishedChapter, context)
 

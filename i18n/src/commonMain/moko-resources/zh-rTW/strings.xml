@@ -845,6 +845,8 @@
     <string name="action_copy_to_clipboard">複製</string>
     <string name="action_update_category">更新類別</string>
     <string name="split_tall_images">分割過高的圖片</string>
+    <string name="pref_add_to_library_on_download">下載時自動加入書架</string>
+    <string name="pref_add_to_library_on_download_summary">下載章節時自動將作品加入書架</string>
     <string name="overlay_header">封面附加元素</string>
     <string name="pref_page_rotate">旋轉寬頁以符合螢幕</string>
     <string name="pref_page_rotate_invert">調換旋轉寬頁方向</string>

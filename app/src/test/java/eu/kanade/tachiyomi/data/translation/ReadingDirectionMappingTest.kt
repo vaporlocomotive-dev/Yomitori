@@ -51,8 +51,12 @@ class ReadingDirectionMappingTest {
         baseConfig.translator.aidokuProtocol shouldBe true
         baseConfig.translator.sendPageImage shouldBe false
         baseConfig.translator.apiProtocol shouldBe "chat_completions"
-        baseConfig.translator.retryCount shouldBe 0
+        baseConfig.translator.retryCount shouldBe 2
         baseConfig.translator.fallback shouldBe null
+
+        prefs.retryCount.set(0)
+        EngineConfigMapping.buildEngineConfig(prefs, "auto_whole").translator.retryCount shouldBe 0
+        prefs.retryCount.set(2)
 
         prefs.aidokuProtocol.set(false)
         val legacyConfig = EngineConfigMapping.buildEngineConfig(prefs, "auto_whole")
@@ -63,7 +67,7 @@ class ReadingDirectionMappingTest {
         prefs.sendPageImage.set(true)
         prefs.apiProtocol.set("responses")
         prefs.apiBase.set("https://example.invalid/v1")
-        prefs.retryCount.set(2)
+        prefs.retryCount.set(3)
         prefs.fallbackEnabled.set(true)
         prefs.fallbackProvider.set("openai")
         prefs.fallbackModel.set("gpt-4o-mini")
@@ -78,7 +82,7 @@ class ReadingDirectionMappingTest {
         updated.translator.sendPageImage shouldBe true
         updated.translator.apiProtocol shouldBe "responses"
         updated.translator.apiBase shouldBe "https://example.invalid/v1/responses"
-        updated.translator.retryCount shouldBe 2
+        updated.translator.retryCount shouldBe 3
         updated.translator.fallback shouldNotBe null
         updated.translator.fallback?.provider shouldBe "openai"
         updated.translator.fallback?.model shouldBe "gpt-4o-mini"
