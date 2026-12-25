@@ -41,6 +41,30 @@ class DownloadImageTransferAndDeleteSafetyTest {
         val root = tempDir.toFile()
         val cap = 64L
 
+        // Chapter-level budget stops aggregate downloads across multiple pages.
+        val chapterBudget = ChapterDownloadBudget(maxBytes = 80L)
+        val firstPage = File(root, "chapter-p1.jpg").apply { createNewFile() }
+        saveDownloadImageResponse(
+            context,
+            responseWithStream(code = 200, declaredLength = 50L, streamBytes = 50L),
+            fileUniFile(firstPage),
+            0L,
+            maxImageBytes = cap,
+            chapterBudget = chapterBudget,
+        )
+        val secondPage = File(root, "chapter-p2.jpg").apply { createNewFile() }
+        shouldThrow<InvalidDownloadResponse> {
+            saveDownloadImageResponse(
+                context,
+                responseWithStream(code = 200, declaredLength = 50L, streamBytes = 50L),
+                fileUniFile(secondPage),
+                0L,
+                maxImageBytes = cap,
+                chapterBudget = chapterBudget,
+            )
+        }
+        secondPage.length() shouldBe 0L
+
         // 1. Declared Content-Length > cap is rejected before writing to disk.
         val declaredFile = File(root, "declared.jpg").apply { createNewFile() }
         val declaredResponse = responseWithStream(

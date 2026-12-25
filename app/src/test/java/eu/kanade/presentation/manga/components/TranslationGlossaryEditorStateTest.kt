@@ -155,5 +155,14 @@ class TranslationGlossaryEditorStateTest {
                 assertTrue(words.all { it in strings.getValue(key) }, "$locale/$key")
             }
         }
+        // ja: the pref_translation privacy block is translated; the onboarding/quickstart/guide
+        // strings still fall back to English upstream and are asserted elsewhere.
+        val japanese = table("ja")
+        for (key in listOf("pref_translation_privacy_summary", "pref_translation_privacy_full")) {
+            assertTrue(
+                listOf("OCR テキスト", "用語", "メモ", "文体の指示", "画像").all { it in japanese.getValue(key) },
+                "ja/$key",
+            )
+        }
     }
 }

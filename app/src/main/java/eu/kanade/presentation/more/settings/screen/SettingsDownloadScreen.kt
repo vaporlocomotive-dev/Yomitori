@@ -47,6 +47,11 @@ object SettingsDownloadScreen : SearchableSettings {
                 title = stringResource(MR.strings.split_tall_images),
                 subtitle = stringResource(MR.strings.split_tall_images_summary),
             ),
+            Preference.PreferenceItem.SwitchPreference(
+                preference = downloadPreferences.addToLibraryOnDownload,
+                title = stringResource(MR.strings.pref_add_to_library_on_download),
+                subtitle = stringResource(MR.strings.pref_add_to_library_on_download_summary),
+            ),
             Preference.PreferenceItem.SliderPreference(
                 value = parallelSourceLimit,
                 valueRange = 1..10,

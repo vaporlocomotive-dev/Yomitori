@@ -68,6 +68,7 @@ class PackageInstallerInstaller(private val service: Service) : Installer(servic
         activeSession = null
         try {
             val installParams = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            installParams.setAppPackageName(entry.expectedPkgName)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 installParams.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
             }

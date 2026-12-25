@@ -48,20 +48,31 @@ class ReadingDirectionMappingTest {
         val baseConfig = EngineConfigMapping.buildEngineConfig(prefs, "auto_whole")
         val baseSig = EngineConfigMapping.signatureFields(prefs)
 
-        baseConfig.translator.aidokuProtocol shouldBe false
+        baseConfig.translator.aidokuProtocol shouldBe true
         baseConfig.translator.sendPageImage shouldBe false
         baseConfig.translator.apiProtocol shouldBe "chat_completions"
-        baseConfig.translator.retryCount shouldBe 0
+        baseConfig.translator.retryCount shouldBe 2
         baseConfig.translator.fallback shouldBe null
+
+        prefs.retryCount.set(0)
+        EngineConfigMapping.buildEngineConfig(prefs, "auto_whole").translator.retryCount shouldBe 0
+        prefs.retryCount.set(2)
+
+        prefs.aidokuProtocol.set(false)
+        val legacyConfig = EngineConfigMapping.buildEngineConfig(prefs, "auto_whole")
+        legacyConfig.translator.aidokuProtocol shouldBe false
+        EngineConfigMapping.signatureFields(prefs) shouldNotBe baseSig
 
         prefs.aidokuProtocol.set(true)
         prefs.sendPageImage.set(true)
         prefs.apiProtocol.set("responses")
-        prefs.retryCount.set(2)
+        prefs.apiBase.set("https://example.invalid/v1")
+        prefs.retryCount.set(3)
         prefs.fallbackEnabled.set(true)
         prefs.fallbackProvider.set("openai")
         prefs.fallbackModel.set("gpt-4o-mini")
-        prefs.fallbackApiBase.set("https://example.invalid/v1")
+        prefs.fallbackApiBase.set("https://fallback.invalid/v1")
+        prefs.fallbackApiProtocol.set("responses")
         prefs.fallbackRetryCount.set(1)
 
         val updated = EngineConfigMapping.buildEngineConfig(prefs, "auto_whole")
@@ -70,11 +81,34 @@ class ReadingDirectionMappingTest {
         updated.translator.aidokuProtocol shouldBe true
         updated.translator.sendPageImage shouldBe true
         updated.translator.apiProtocol shouldBe "responses"
-        updated.translator.retryCount shouldBe 2
+        updated.translator.apiBase shouldBe "https://example.invalid/v1/responses"
+        updated.translator.retryCount shouldBe 3
         updated.translator.fallback shouldNotBe null
         updated.translator.fallback?.provider shouldBe "openai"
         updated.translator.fallback?.model shouldBe "gpt-4o-mini"
+        updated.translator.fallback?.apiProtocol shouldBe "responses"
+        updated.translator.fallback?.apiBase shouldBe "https://api.openai.com/v1/responses"
         updated.translator.fallback?.retryCount shouldBe 1
         updatedSig shouldNotBe baseSig
+
+        prefs.fallbackProvider.set("custom")
+        EngineConfigMapping.buildEngineConfig(prefs, "auto_whole").translator.fallback?.apiBase shouldBe
+            "https://fallback.invalid/v1/responses"
+
+        // Empty fallbackApiBase inherits primary apiBase for matching editable provider only.
+        prefs.provider.set("custom")
+        prefs.apiBase.set("https://primary.invalid/v1")
+        prefs.fallbackApiBase.set("")
+        prefs.fallbackApiProtocol.set("chat_completions")
+        prefs.fallbackProvider.set("")
+        EngineConfigMapping.buildEngineConfig(prefs, "auto_whole").translator.fallback?.apiBase shouldBe
+            "https://primary.invalid/v1/chat/completions"
+
+        prefs.fallbackProvider.set("custom")
+        EngineConfigMapping.buildEngineConfig(prefs, "auto_whole").translator.fallback?.apiBase shouldBe
+            "https://primary.invalid/v1/chat/completions"
+
+        prefs.fallbackProvider.set("sakura")
+        EngineConfigMapping.buildEngineConfig(prefs, "auto_whole").translator.fallback?.apiBase shouldBe ""
     }
 }

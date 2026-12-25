@@ -33,6 +33,36 @@ import java.util.zip.GZIPOutputStream
 class ExtensionStoreServiceTest {
 
     @Test
+    fun `rejects legacy extension list exceeding max extension count cap`() {
+        val item =
+            """{"name":"S","pkg":"eu.ext.s","apk":"s.apk","lang":"en","code":1,"version":"1.5.1","nsfw":0,"sources":null}"""
+        val oversizedList = buildString {
+            append('[')
+            repeat(ExtensionStoreService.MAX_EXTENSIONS_COUNT + 1) { index ->
+                if (index > 0) append(',')
+                append(item)
+            }
+            append(']')
+        }
+        val store = ExtensionStore(
+            indexUrl = "https://store.example/repo.json",
+            name = "Legacy Store",
+            badgeLabel = "Legacy",
+            signingKey = VALID_SIGNING_KEY,
+            contact = ExtensionStore.Contact(website = "https://store.example", discord = null),
+            isLegacy = true,
+            extensionListUrl = null,
+        )
+        withService(
+            handler = { request -> okResponse(request, oversizedList) },
+        ) { service, _ ->
+            val result = service.getExtensions(store)
+            result.isFailure shouldBe true
+            result.exceptionOrNull().shouldBeInstanceOf<IOException>()
+        }
+    }
+
+    @Test
     fun `normal HTTPS legacy to v2 flow preserves signing key and loads extensions`() {
         val v2ProtoStore = NetworkExtensionStore(
             name = "Trusted Store",

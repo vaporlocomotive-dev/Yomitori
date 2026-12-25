@@ -12,8 +12,7 @@ on:
         required: false
         default: false
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: app-release-${{ github.ref }}
@@ -32,10 +31,16 @@ jobs:
         id: pick
         env:
           GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          if [ "$REF_TYPE" != "tag" ] && [ "$REF" != "refs/heads/main" ]; then
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "$GH_TOKEN" ]; then
-            echo "RUNNER_CHECK_TOKEN not set; falling back to ubuntu-latest"
+            echo "::warning::RUNNER_CHECK_TOKEN not set; falling back to ubuntu-latest"
             echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -82,6 +87,8 @@ jobs:
         id: meta
         env:
           INPUT_PUBLISH: ${{ inputs.publish_release }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           if [ -n "$(git status --porcelain)" ]; then
@@ -101,12 +108,12 @@ jobs:
           fi
 
           TAG="v${VERSION_NAME}"
-          if [ "${{ github.ref_type }}" = "tag" ] && [ "${{ github.ref_name }}" != "$TAG" ]; then
-            echo "Tag ${{ github.ref_name }} does not match expected tag $TAG" >&2
+          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "$TAG" ]; then
+            echo "Tag $REF_NAME does not match expected tag $TAG" >&2
             exit 1
           fi
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "$INPUT_PUBLISH" = "true" ]; then
-            if [ "${{ github.ref_type }}" != "tag" ] || [ "${{ github.ref_name }}" != "$TAG" ]; then
+          if [ "$INPUT_PUBLISH" = "true" ]; then
+            if [ "$REF_TYPE" != "tag" ] || [ "$REF_NAME" != "$TAG" ]; then
               echo "publish_release=true requires running from tag $TAG" >&2
               exit 1
             fi
@@ -300,6 +307,7 @@ jobs:
           APP_SHORT_SHA: ${{ steps.meta.outputs.app_short_sha }}
           APK_NAME: ${{ steps.meta.outputs.apk_name }}
           EXPECTED_CERT_VAR: ${{ vars.YOMITORI_EXPECTED_CERT_SHA256 }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           RELEASE_DIR="$RUNNER_TEMP/release-assets"
@@ -313,7 +321,7 @@ jobs:
           CERT_ARGS=()
           if [ -n "$EXPECTED_CERT_VAR" ]; then
             CERT_ARGS=(--expected-cert-sha256 "$EXPECTED_CERT_VAR")
-          elif [ "${{ github.repository }}" = "vaporlocomotive-dev/Yomitori" ]; then
+          elif [ "$REPOSITORY" = "vaporlocomotive-dev/Yomitori" ]; then
             CERT_ARGS=(--expected-cert-sha256 "7f684b9845ce2e6145bcd0fe03b98227e8b9e5330dbaf0aef98143e5c62d2324")
           fi
 

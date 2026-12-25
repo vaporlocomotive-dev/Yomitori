@@ -10,9 +10,27 @@ import tachiyomi.domain.translation.service.TranslationPreferences
 
 class KoreanTranslationConfigTest {
     @Test
-    fun `Korean defaults never include Chinese examples`() {
+    fun `Korean defaults use Aidoku V2 without legacy few-shot examples`() {
         val prefs = TranslationPreferences(InMemoryPreferenceStore())
         val config = EngineConfigMapping.buildEngineConfig(prefs, "auto_whole")
+        config.translator.aidokuProtocol shouldBe true
+        config.translator.sendPageImage shouldBe false
+        config.translator.fromLangName shouldBe "Japanese"
+        config.translator.toLangName shouldBe "Korean"
+        config.translator.sampleSource shouldBe ""
+        config.translator.sampleTarget shouldBe ""
+        config.render.orientation shouldBe TextOrientation.HORIZONTAL
+        prefs.keepMaterials.get() shouldBe true
+        prefs.provider.get() shouldBe "custom"
+    }
+
+    @Test
+    fun `legacy Korean protocol keeps Japanese to Korean examples and never includes Chinese examples`() {
+        val prefs = TranslationPreferences(InMemoryPreferenceStore()).apply {
+            aidokuProtocol.set(false)
+        }
+        val config = EngineConfigMapping.buildEngineConfig(prefs, "auto_whole")
+        config.translator.aidokuProtocol shouldBe false
         config.translator.fromLangName shouldBe "Japanese"
         config.translator.toLangName shouldBe "Korean"
         config.translator.sampleSource shouldBe
@@ -22,9 +40,6 @@ class KoreanTranslationConfigTest {
         val withoutExample = config.translator.copy(sampleSource = "", sampleTarget = "")
         TranslationContext.fromTranslator(config.translator) shouldNotBe
             TranslationContext.fromTranslator(withoutExample)
-        config.render.orientation shouldBe TextOrientation.HORIZONTAL
-        prefs.keepMaterials.get() shouldBe true
-        prefs.provider.get() shouldBe "custom"
     }
 
     @Test
@@ -40,18 +55,22 @@ class KoreanTranslationConfigTest {
     }
 
     @Test
-    fun `Korean examples only apply to Japanese source`() {
-        val prefs = TranslationPreferences(InMemoryPreferenceStore())
-        prefs.sourceLangName.set("English")
+    fun `Korean examples only apply to Japanese source in legacy mode`() {
+        val prefs = TranslationPreferences(InMemoryPreferenceStore()).apply {
+            aidokuProtocol.set(false)
+            sourceLangName.set("English")
+        }
         val translator = EngineConfigMapping.buildEngineConfig(prefs, "boxfill").translator
         translator.sampleSource shouldBe ""
         translator.sampleTarget shouldBe ""
     }
 
     @Test
-    fun `Chinese examples only apply to their own target language`() {
-        val prefs = TranslationPreferences(InMemoryPreferenceStore())
-        prefs.targetLangName.set(TranslationPreferences.TRAD_CHINESE_LANG)
+    fun `Chinese examples only apply to their own target language in legacy mode`() {
+        val prefs = TranslationPreferences(InMemoryPreferenceStore()).apply {
+            aidokuProtocol.set(false)
+            targetLangName.set(TranslationPreferences.TRAD_CHINESE_LANG)
+        }
         EngineConfigMapping.buildEngineConfig(prefs, "boxfill").translator.sampleTarget.isNotBlank() shouldBe true
         prefs.targetLangName.set("English")
         EngineConfigMapping.buildEngineConfig(prefs, "boxfill").translator.sampleTarget shouldBe ""

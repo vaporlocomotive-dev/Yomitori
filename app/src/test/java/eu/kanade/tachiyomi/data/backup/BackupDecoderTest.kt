@@ -73,6 +73,16 @@ class BackupDecoderTest {
     }
 
     @Test
+    fun `gzip bomb with extreme expansion ratio is rejected before hitting decoded cap`() {
+        val zeros = ByteArray(2 * 1024 * 1024)
+        val bomb = gzip(zeros)
+        val decoder = BackupDecoder(context = mockContext(), parser = ProtoBuf)
+        shouldThrow<IOException> {
+            decoder.decode(ByteArrayInputStream(bomb))
+        }
+    }
+
+    @Test
     fun `null input stream and short headers normalize to IOException`() {
         val resolver = mockk<ContentResolver>()
         val context = mockContext(resolver)

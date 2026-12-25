@@ -109,8 +109,8 @@ android {
     defaultConfig {
         applicationId = "app.yomitori.yakuyomi"
 
-        versionCode = 129
-        versionName = "0.23.0-yomitori.63"
+        versionCode = 130
+        versionName = "0.23.0-yomitori.64"
 
         buildConfigField("String", "COMMIT_COUNT", "\"${getLatestCommitCount()}\"")
         buildConfigField("String", "COMMIT_SHA", "\"${getLatestCommitSha()}\"")

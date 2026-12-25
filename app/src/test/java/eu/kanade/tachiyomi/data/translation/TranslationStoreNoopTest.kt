@@ -155,6 +155,56 @@ class TranslationStoreNoopTest {
     }
 
     @Test
+    fun `batch translate marks are omitted when empty and persisted with noop support when present`() {
+        val fixture = Fixture()
+        val marks = TranslationStore.PendingMarks(
+            batchTranslate = linkedMapOf(21L to 1_000L, 22L to 2_000L),
+        )
+        fixture.store.save(emptyList(), paused = false, nightPaused = false, marks = marks)
+        fixture.written["pending_batch_translate"] shouldBe setOf("21:1000", "22:2000")
+        fixture.written.size shouldBe 5
+        fixture.useWrittenSnapshot()
+
+        // Unchanged snapshot with batchTranslate should take the empty apply() fast path.
+        fixture.store.save(
+            emptyList(),
+            paused = false,
+            nightPaused = false,
+            marks = marks.copy(batchTranslate = linkedMapOf(22L to 2_000L, 21L to 1_000L)),
+        )
+        verifySequence {
+            fixture.preferences.all
+            fixture.preferences.edit()
+            fixture.editor.apply()
+        }
+        fixture.written shouldBe emptyMap()
+
+        // Clearing batchTranslate removes the optional key and returns to the 4-key layout.
+        fixture.store.save(emptyList(), paused = false, nightPaused = false, marks = TranslationStore.PendingMarks())
+        fixture.written.size shouldBe 4
+        ("pending_batch_translate" in fixture.written) shouldBe false
+    }
+
+    @Test
+    fun `pre-restore pending mark removal reports presence and persists remaining ids`() {
+        val fixture = Fixture(
+            emptyQueueSnapshot() + (
+                "pending_batch_translate" to setOf("21:1000", "22:2000")
+                ),
+        )
+        fixture.store.hasPendingMark(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, 21L) shouldBe true
+        fixture.store.hasPendingMark(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, 23L) shouldBe false
+
+        fixture.store.removePendingMark(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, 21L)
+        fixture.written["pending_batch_translate"] shouldBe setOf("22:2000")
+
+        fixture.useWrittenSnapshot()
+        fixture.store.removePendingMark(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, 22L)
+        ("pending_batch_translate" in fixture.written) shouldBe true
+        fixture.written["pending_batch_translate"] shouldBe null
+    }
+
+    @Test
     fun `fatal flush preserves a failed commit`() {
         val fixture = Fixture(emptyQueueSnapshot(), commitSucceeds = false)
         fixture.store.save(emptyList(), paused = false, nightPaused = false)
@@ -193,7 +243,14 @@ class TranslationStoreNoopTest {
             val context = mockk<Context>()
             every { context.getSharedPreferences("active_translations", Context.MODE_PRIVATE) } returns preferences
             every { preferences.all } answers { stored.toMutableMap() }
+            every { preferences.getStringSet(any(), any()) } answers {
+                stored[firstArg<String>()] as? Set<String>
+            }
             every { preferences.edit() } returns editor
+            every { editor.remove(any()) } answers {
+                written[firstArg<String>()] = null
+                editor
+            }
             every { editor.clear() } returns editor
             every { editor.putBoolean(any(), any()) } answers {
                 written[firstArg<String>()] = secondArg<Boolean>()

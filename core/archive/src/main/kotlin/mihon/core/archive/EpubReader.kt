@@ -82,6 +82,7 @@ class EpubReader @JvmOverloads constructor(
                     "EPUB container.xml exceeds maximum size ($maxContainerBytes bytes)"
                 }
             }
+            rejectUnsafeXmlEntities(bytes, "container.xml")
             val metaDoc = Jsoup.parse(ByteArrayInputStream(bytes), null, "", Parser.xmlParser())
             val container = metaDoc.children().firstOrNull {
                 it.tag().localName().equals("container", ignoreCase = true)
@@ -106,6 +107,7 @@ class EpubReader @JvmOverloads constructor(
                 "EPUB package document exceeds maximum size ($maxPackageBytes bytes)"
             }
         }
+        rejectUnsafeXmlEntities(bytes, ref)
         return Jsoup.parse(ByteArrayInputStream(bytes), null, "", Parser.xmlParser())
     }
 
@@ -160,9 +162,9 @@ class EpubReader @JvmOverloads constructor(
     }
 
     /**
-     * Extracts each spine document once, within the per-document and cumulative byte limits.
+     * Extracts each spine document once within per-document and cumulative byte limits,
+     * lazily inspecting one document at a time for cover discovery without buffering the whole book.
      */
-    /** Lazily inspects spine documents one at a time for cover discovery without buffering the whole book. */
     private fun lazySpineImagesSequence(document: Document, packageHref: String): Sequence<String> = sequence {
         val pages = spineDocuments(document, getParentDirectory(packageHref))
         if (pages.isEmpty()) return@sequence
@@ -270,6 +272,7 @@ class EpubReader @JvmOverloads constructor(
     }
 
     private fun pageImageReferences(bytes: ByteArray, mediaType: String, chargeExpansion: (Int) -> Unit): List<String> {
+        rejectUnsafeXmlEntities(bytes, mediaType)
         val xml = Jsoup.parse(bytes.inputStream(), null, "", Parser.xmlParser())
         val standalone = mediaType == SVG_MEDIA_TYPE
         val legacy = !standalone && xml.children().firstOrNull()?.isUnqualified() == true
@@ -384,6 +387,9 @@ class EpubReader @JvmOverloads constructor(
         val relativePath = percentEscapes.replace(href.substringBefore('#').substringBefore('?')) {
             decodePercentEscapes(it.value)
         }
+        if ('\u0000' in basePath || '\u0000' in relativePath) {
+            throw IOException("Invalid NUL character in EPUB path")
+        }
         val isRootRelative = relativePath.startsWith('/') ||
             relativePath.startsWith('\\') ||
             relativePath.startsWith(pathSeparator)
@@ -428,6 +434,19 @@ class EpubReader @JvmOverloads constructor(
         private const val READ_BUFFER_BYTES = 8 * 1024
         private val uriScheme = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
         private val percentEscapes = Regex("(?:%[0-9a-fA-F]{2})+")
+        private val unsafeXmlEntityPattern = Regex("""<!\s*ENTITY\b""", RegexOption.IGNORE_CASE)
+
+        internal fun rejectUnsafeXmlEntities(bytes: ByteArray, context: String) {
+            val charset = when {
+                bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
+                bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
+                else -> Charsets.UTF_8
+            }
+            val text = String(bytes, charset)
+            if (unsafeXmlEntityPattern.containsMatchIn(text)) {
+                throw IOException("EPUB XML entity declarations are disallowed ($context)")
+            }
+        }
 
         private fun decodePercentEscapes(value: String): String {
             val bytes = ByteArray(value.length / 3)

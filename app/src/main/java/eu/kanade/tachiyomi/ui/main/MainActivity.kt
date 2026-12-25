@@ -540,7 +540,7 @@ class MainActivity : BaseActivity() {
 
     private fun handleIntentAction(intent: Intent, navigator: Navigator): Boolean {
         val notificationId = intent.getIntExtra("notificationId", -1)
-        if (notificationId > -1) {
+        if (notificationId > -1 && isNotificationEntryComponent(packageName, intent.component?.className)) {
             NotificationReceiver.dismissNotification(
                 applicationContext,
                 notificationId,
@@ -631,6 +631,9 @@ class MainActivity : BaseActivity() {
         const val INTENT_SEARCH_FILTER = "filter"
     }
 }
+
+internal fun isNotificationEntryComponent(packageName: String, componentClass: String?): Boolean =
+    componentClass == "$packageName.NotificationMainActivity"
 
 // Splash screen
 private const val SPLASH_MIN_DURATION = 500 // ms

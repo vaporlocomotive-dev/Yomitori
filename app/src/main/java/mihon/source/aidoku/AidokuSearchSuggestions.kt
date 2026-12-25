@@ -26,11 +26,19 @@ internal class AidokuSearchSuggestions(
         val url = buildUrl(rawQuery) ?: return emptyList()
         val headerBuilder = baseHeaders().newBuilder()
         for ((k, v) in config.headers) {
-            if (!AidokuHostStore.isValidHeaderName(k)) continue
+            if (!AidokuHostStore.isAllowedWasmHeader(k, v)) continue
             val sanitized = AidokuHostStore.sanitizeHeaderValue(k, v) ?: continue
             headerBuilder.set(k, sanitized)
         }
-        val request = Request.Builder().url(url).headers(headerBuilder.build()).build()
+        val parsedUrl = url.toHttpUrlOrNull() ?: return emptyList()
+        val request = Request.Builder()
+            .url(parsedUrl)
+            .headers(headerBuilder.build())
+            .tag(
+                AidokuRequestOrigin::class.java,
+                AidokuRequestOrigin(parsedUrl.scheme, parsedUrl.host, parsedUrl.port),
+            )
+            .build()
         return suspendCancellableCoroutine { continuation ->
             val call = client.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }

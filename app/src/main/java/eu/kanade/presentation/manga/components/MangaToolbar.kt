@@ -5,6 +5,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.FlipToBack
 import androidx.compose.material.icons.outlined.SelectAll
+import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.surfaceColorAtElevation
@@ -20,6 +21,8 @@ import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.AppBarActions
 import eu.kanade.presentation.components.AppBarTitle
 import eu.kanade.presentation.components.DownloadDropdownMenu
+import eu.kanade.presentation.components.TranslateDropdownMenu
+import eu.kanade.presentation.manga.BatchTranslateAction
 import eu.kanade.presentation.manga.DownloadAction
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
@@ -32,6 +35,7 @@ fun MangaToolbar(
     navigateUp: () -> Unit,
     onClickFilter: () -> Unit,
     onClickShare: (() -> Unit)?,
+    onClickBatchTranslate: ((BatchTranslateAction) -> Unit)? = null,
     onClickDownload: ((DownloadAction) -> Unit)?,
     onClickEditCategory: (() -> Unit)?,
     onClickRefresh: () -> Unit,
@@ -66,6 +70,15 @@ fun MangaToolbar(
             .copy(alpha = if (isActionMode) 1f else backgroundAlphaProvider()),
         navigateUp = navigateUp,
         actions = {
+            var translateExpanded by remember { mutableStateOf(false) }
+            if (onClickBatchTranslate != null) {
+                val onDismissRequest = { translateExpanded = false }
+                TranslateDropdownMenu(
+                    expanded = translateExpanded,
+                    onDismissRequest = onDismissRequest,
+                    onTranslateClicked = onClickBatchTranslate,
+                )
+            }
             var downloadExpanded by remember { mutableStateOf(false) }
             if (onClickDownload != null) {
                 val onDismissRequest = { downloadExpanded = false }
@@ -95,6 +108,15 @@ fun MangaToolbar(
                             ),
                         )
                         return@buildList
+                    }
+                    if (onClickBatchTranslate != null) {
+                        add(
+                            AppBar.Action(
+                                title = stringResource(MR.strings.manga_batch_translate),
+                                icon = Icons.Outlined.Translate,
+                                onClick = { translateExpanded = !translateExpanded },
+                            ),
+                        )
                     }
                     if (onClickDownload != null) {
                         add(

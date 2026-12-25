@@ -6,8 +6,7 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: app-ci-${{ github.workflow }}-${{ github.ref }}
@@ -17,6 +16,8 @@ jobs:
   pick-runner:
     name: Select Runner
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
     steps:
@@ -24,14 +25,16 @@ jobs:
         id: pick
         env:
           GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ] || { [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" != "refs/heads/main" ]; }; then
+          if [ "$EVENT_NAME" = "pull_request" ] || [ "$REF" != "refs/heads/main" ]; then
             echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ -z "$GH_TOKEN" ]; then
-            echo "RUNNER_CHECK_TOKEN not set; falling back to ubuntu-latest"
+            echo "::warning::RUNNER_CHECK_TOKEN not set; falling back to ubuntu-latest"
             echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -51,6 +54,8 @@ jobs:
     name: Spotless, unit tests, and R8 release check
     needs: pick-runner
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
+    permissions:
+      contents: read
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

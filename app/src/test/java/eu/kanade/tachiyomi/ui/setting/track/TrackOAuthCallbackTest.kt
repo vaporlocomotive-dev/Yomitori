@@ -3,7 +3,6 @@ package eu.kanade.tachiyomi.ui.setting.track
 import eu.kanade.tachiyomi.data.track.OAuthState
 import eu.kanade.tachiyomi.data.track.PkceVerifierStore
 import eu.kanade.tachiyomi.data.track.TrackerManager
-import eu.kanade.tachiyomi.data.track.anilist.AnilistApi
 import eu.kanade.tachiyomi.data.track.bangumi.BangumiApi
 import eu.kanade.tachiyomi.data.track.executeOAuthLogin
 import eu.kanade.tachiyomi.data.track.hikka.HikkaApi
@@ -29,7 +28,6 @@ class TrackOAuthCallbackTest {
     @BeforeEach
     @AfterEach
     fun clearPendingOAuthStates() {
-        AnilistApi.clearPendingOAuthState()
         MyAnimeListApi.clearPendingAuthState()
         MangaBakaApi.clearPendingAuthState()
         BangumiApi.clearPendingOAuthState()
@@ -45,8 +43,6 @@ class TrackOAuthCallbackTest {
         val events = mutableListOf<String>()
         val callbacks = TrackOAuthCallbacks(
             isAvailable = { it in availableTrackers },
-            consumeAniListState = AnilistApi::consumePendingOAuthState,
-            loginAniList = { events += "anilist:login:$it" },
             consumeMangaBakaState = MangaBakaApi::consumePendingOAuthState,
             clearMangaBakaPendingAuth = {
                 MangaBakaApi.clearPendingAuthState()
@@ -142,7 +138,7 @@ class TrackOAuthCallbackTest {
     }
 
     @Test
-    fun `AniList callback rejects missing empty mismatched and replayed states and accepts valid one-time state`() =
+    fun `AniList callback never replaces the existing session`() =
         runTest {
             val (callbacks, events) = callbacksRig()
 
@@ -153,30 +149,9 @@ class TrackOAuthCallbackTest {
             }
             assertTrue(events.isEmpty())
 
-            val state = AnilistApi.authUrlParameters()["state"]
-            assertNotNull(state)
-
-            // Mismatched state is rejected without consuming pending state.
-            val wrongParams = TrackLoginActivity.parseCallbackParameters(
-                null,
-                "access_token=attacker&state=wrong-state",
-                ::decode,
-            )
-            TrackLoginActivity.dispatchTrackOAuthCallback("anilist-auth", wrongParams, callbacks)
+            val params = TrackLoginActivity.parseCallbackParameters(null, "access_token=token&state=state", ::decode)
+            TrackLoginActivity.dispatchTrackOAuthCallback("anilist-auth", params, callbacks)
             assertTrue(events.isEmpty())
-
-            // Valid callback succeeds once.
-            val validParams = TrackLoginActivity.parseCallbackParameters(
-                null,
-                "access_token=real-token&state=$state",
-                ::decode,
-            )
-            TrackLoginActivity.dispatchTrackOAuthCallback("anilist-auth", validParams, callbacks)
-            assertEquals(listOf("anilist:login:real-token"), events)
-
-            // Replayed callback with same state is rejected.
-            TrackLoginActivity.dispatchTrackOAuthCallback("anilist-auth", validParams, callbacks)
-            assertEquals(listOf("anilist:login:real-token"), events)
         }
 
     @Test
@@ -359,5 +334,14 @@ class TrackOAuthCallbackTest {
         assertEquals("query-state", params["state"])
         assertEquals("frag-token", params["access_token"])
         assertEquals("Bearer", params["token_type"])
+    }
+
+    @Test
+    fun `OAuthState expires after TTL`() {
+        var now = 0L
+        val stateStore = OAuthState(clockNanos = { now }, ttlNanos = 1_000L)
+        val issued = stateStore.issue()
+        now = 1_001L
+        assertFalse(stateStore.consume(issued))
     }
 }

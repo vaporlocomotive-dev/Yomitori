@@ -1,10 +1,7 @@
 package eu.kanade.tachiyomi.data.track.anilist
 
-import android.net.Uri
-import androidx.core.net.toUri
 import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.data.database.models.Track
-import eu.kanade.tachiyomi.data.track.OAuthState
 import eu.kanade.tachiyomi.data.track.anilist.dto.ALAddMangaResult
 import eu.kanade.tachiyomi.data.track.anilist.dto.ALCurrentUserResult
 import eu.kanade.tachiyomi.data.track.anilist.dto.ALOAuth
@@ -346,32 +343,12 @@ class AnilistApi(val client: OkHttpClient, interceptor: AnilistInterceptor) {
         }
     }
 
-    fun consumeOAuthState(state: String?): Boolean = oauthState.consume(state)
-
     companion object {
-        private const val CLIENT_ID = "16329"
         private const val API_URL = "https://graphql.anilist.co/"
-        private const val BASE_URL = "https://anilist.co/api/v2/"
         private const val BASE_MANGA_URL = "https://anilist.co/manga/"
-
-        private val oauthState = OAuthState()
 
         fun mangaUrl(mediaId: Long): String {
             return BASE_MANGA_URL + mediaId
         }
-
-        internal fun authUrlParameters(): Map<String, String> = linkedMapOf(
-            "client_id" to CLIENT_ID,
-            "response_type" to "token",
-            "state" to oauthState.issue(),
-        )
-
-        internal fun consumePendingOAuthState(state: String?): Boolean = oauthState.consume(state)
-
-        internal fun clearPendingOAuthState() = oauthState.clear()
-
-        fun authUrl(): Uri = "${BASE_URL}oauth/authorize".toUri().buildUpon().apply {
-            authUrlParameters().forEach { (key, value) -> appendQueryParameter(key, value) }
-        }.build()
     }
 }

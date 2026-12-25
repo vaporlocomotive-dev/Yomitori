@@ -27,7 +27,14 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
 
     private val authClient = client.newBuilder()
         .dns(Dns.SYSTEM)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .addInterceptor(interceptor)
+        .build()
+
+    private val tokenClient = client.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     fun getApiFromUrl(url: String): String {
@@ -50,7 +57,7 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
         val safeApiUrl = redactUrl(apiUrl)
         try {
             with(json) {
-                client.newCall(request).execute().use {
+                tokenClient.newCall(request).execute().use {
                     when (it.code) {
                         200 -> return it.parseAs<AuthenticationDto>().token
                         401 -> {
@@ -88,13 +95,12 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
     }
 
     private fun getApiVolumesUrl(url: String): String {
-        return "${getApiFromUrl(url)}/Series/volumes?seriesId=${getIdFromUrl(url)}"
+        return buildVolumesUrl(url).toString()
     }
 
     /* Strips serie id from URL */
     private fun getIdFromUrl(url: String): Int {
-        return requireValidKavitaUrl(url).pathSegments.lastOrNull { it.isNotEmpty() }?.toIntOrNull()
-            ?: throw IOException("Invalid Kavita series ID")
+        return extractSeriesId(requireValidKavitaUrl(url))
     }
 
     /*
@@ -128,8 +134,7 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
     }
 
     private fun getLatestChapterRead(url: String): Double {
-        val seriesId = getIdFromUrl(url)
-        val requestUrl = "${getApiFromUrl(url)}/Tachiyomi/latest-chapter?seriesId=$seriesId"
+        val requestUrl = buildLatestChapterUrl(url).toString()
         try {
             with(json) {
                 authClient.newCall(GET(requestUrl)).execute().use {
@@ -162,7 +167,7 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
 
             val track = seriesDto.toTrack()
             track.apply {
-                cover_url = seriesDto.thumbnail_url.toString()
+                cover_url = sanitizeThumbnailUrl(seriesDto.thumbnail_url)
                 tracking_url = validatedUrl
                 total_chapters = getTotalChapters(validatedUrl)
 
@@ -182,11 +187,7 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
 
     suspend fun updateProgress(track: Track): Track {
         val validatedUrl = requireValidKavitaUrl(track.tracking_url).toString()
-        val requestUrl = "${getApiFromUrl(
-            validatedUrl,
-        )}/Tachiyomi/mark-chapter-until-as-read?seriesId=${getIdFromUrl(
-            validatedUrl,
-        )}&chapterNumber=${track.last_chapter_read}"
+        val requestUrl = buildMarkChapterUntilAsReadUrl(validatedUrl, track.last_chapter_read).toString()
         authClient.newCall(
             POST(requestUrl, body = "{}".toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())),
         )
@@ -204,16 +205,26 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
                 throw IOException("Invalid Kavita URL")
             }
             val parsed = trimmed.toHttpUrlOrNull() ?: throw IOException("Invalid Kavita URL")
+            val segments = parsed.pathSegments.filter { it.isNotEmpty() }
             if (
                 (parsed.scheme != "http" && parsed.scheme != "https") ||
                 parsed.host.isBlank() ||
                 parsed.username.isNotEmpty() ||
                 parsed.password.isNotEmpty() ||
-                parsed.fragment != null
+                parsed.encodedQuery != null ||
+                parsed.fragment != null ||
+                segments.isEmpty()
             ) {
                 throw IOException("Invalid Kavita URL")
             }
-            return parsed
+            return HttpUrl.Builder()
+                .scheme(parsed.scheme)
+                .host(parsed.host)
+                .port(parsed.port)
+                .apply {
+                    segments.forEach { addPathSegment(it) }
+                }
+                .build()
         }
 
         internal fun canonicalKavitaApiBase(rawUrl: String, requireApiSegment: Boolean = false): String? {
@@ -226,6 +237,7 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
                 url.host.isBlank() ||
                 url.username.isNotEmpty() ||
                 url.password.isNotEmpty() ||
+                url.encodedQuery != null ||
                 url.fragment != null
             ) {
                 return null
@@ -246,6 +258,63 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
                 }
                 .build()
                 .toString()
+        }
+
+        internal fun extractSeriesId(validatedUrl: HttpUrl): Int {
+            return validatedUrl.pathSegments.lastOrNull { it.isNotEmpty() }?.toIntOrNull()
+                ?: throw IOException("Invalid Kavita series ID")
+        }
+
+        private fun requireApiBaseHttpUrl(validatedUrl: HttpUrl): HttpUrl {
+            return canonicalKavitaApiBase(validatedUrl.toString(), requireApiSegment = false)
+                ?.toHttpUrlOrNull()
+                ?: throw IOException("Invalid Kavita API URL")
+        }
+
+        internal fun buildVolumesUrl(seriesUrl: String): HttpUrl {
+            val validated = requireValidKavitaUrl(seriesUrl)
+            val seriesId = extractSeriesId(validated)
+            return requireApiBaseHttpUrl(validated).newBuilder()
+                .addPathSegments("Series/volumes")
+                .addQueryParameter("seriesId", seriesId.toString())
+                .build()
+        }
+
+        internal fun buildLatestChapterUrl(seriesUrl: String): HttpUrl {
+            val validated = requireValidKavitaUrl(seriesUrl)
+            val seriesId = extractSeriesId(validated)
+            return requireApiBaseHttpUrl(validated).newBuilder()
+                .addPathSegments("Tachiyomi/latest-chapter")
+                .addQueryParameter("seriesId", seriesId.toString())
+                .build()
+        }
+
+        internal fun buildMarkChapterUntilAsReadUrl(seriesUrl: String, chapterNumber: Double): HttpUrl {
+            if (!chapterNumber.isFinite()) {
+                throw IOException("Invalid chapter number")
+            }
+            val validated = requireValidKavitaUrl(seriesUrl)
+            val seriesId = extractSeriesId(validated)
+            return requireApiBaseHttpUrl(validated).newBuilder()
+                .addPathSegments("Tachiyomi/mark-chapter-until-as-read")
+                .addQueryParameter("seriesId", seriesId.toString())
+                .addQueryParameter("chapterNumber", chapterNumber.toString())
+                .build()
+        }
+
+        internal fun sanitizeThumbnailUrl(rawUrl: String?): String {
+            val trimmed = rawUrl?.trim().orEmpty()
+            if (trimmed.isEmpty() || trimmed.any(Char::isISOControl)) return ""
+            val parsed = trimmed.toHttpUrlOrNull() ?: return ""
+            if (
+                (parsed.scheme != "http" && parsed.scheme != "https") ||
+                parsed.host.isBlank() ||
+                parsed.username.isNotEmpty() ||
+                parsed.password.isNotEmpty()
+            ) {
+                return ""
+            }
+            return parsed.toString()
         }
 
         internal fun buildAuthenticateUrl(apiUrl: String, apiKey: String): HttpUrl {

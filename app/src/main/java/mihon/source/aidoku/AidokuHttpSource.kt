@@ -79,9 +79,25 @@ internal class AidokuHttpSource(
         )
     }
 
-    // Important: WASM `net` module uses base client WITHOUT `AidokuImageInterceptor`
-    // so `get_image_request` / `process_page_image` never recurse into this source client.
-    private val wasmNetClient: OkHttpClient = baseHttpClient
+    // Isolate cookies per `.aix` source so one source cannot read or overwrite another source's
+    // session cookies or the shared app CookieJar, and keep `AidokuImageInterceptor` off WASM net.
+    private val isolatedCookieJar = SourceIsolatedCookieJar()
+    private val wasmNetClient: OkHttpClient = baseHttpClient.newBuilder()
+        .cookieJar(isolatedCookieJar)
+        .addNetworkInterceptor { chain ->
+            val req = chain.request()
+            val origin = req.tag(AidokuRequestOrigin::class.java)
+            if (origin == null || origin.matches(req.url)) {
+                chain.proceed(req)
+            } else {
+                val stripped = req.newBuilder()
+                for (sensitive in AidokuHostStore.CROSS_ORIGIN_STRIPPED_HEADERS) {
+                    stripped.removeHeader(sensitive)
+                }
+                chain.proceed(stripped.build())
+            }
+        }
+        .build()
 
     private val notificationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -106,7 +122,7 @@ internal class AidokuHttpSource(
     private var lastProcessedRawPage: SoftReference<CachedRawPage>? = null
 
     override val client: OkHttpClient by lazy {
-        val builder = baseHttpClient.newBuilder()
+        val builder = wasmNetClient.newBuilder()
         val interceptors = builder.interceptors()
         val cfIndex = interceptors.indexOfFirst { it is CloudflareInterceptor }
         if (cfIndex >= 0) {
@@ -138,14 +154,13 @@ internal class AidokuHttpSource(
 
     override val baseUrl: String
         get() {
-            val fromDefaults = (defaultsStore.getRaw("url") as? AidokuDefaultValue.Str)?.value
-                ?.toHttpUrlOrNull()
-                ?.toString()
-                ?.trimEnd('/')
+            val fromDefaults = sanitizeBaseUrl(
+                (defaultsStore.getRaw("url") as? AidokuDefaultValue.Str)?.value,
+            )
             if (fromDefaults != null) return fromDefaults
             val dynamic = cachedDynamicBaseUrl
             if (dynamic != null) return dynamic
-            return pkg.baseUrl.trimEnd('/').ifBlank { "https://localhost.invalid" }
+            return sanitizeBaseUrl(pkg.baseUrl) ?: "https://localhost.invalid"
         }
 
     internal fun ensureDynamicBaseUrl(forceRefresh: Boolean = false): String {
@@ -153,11 +168,7 @@ internal class AidokuHttpSource(
             (forceRefresh || dynamicBaseUrlResolved.compareAndSet(false, true))
         ) {
             try {
-                val resolved = runtime.getBaseUrl()
-                    ?.trim()
-                    ?.toHttpUrlOrNull()
-                    ?.toString()
-                    ?.trimEnd('/')
+                val resolved = sanitizeBaseUrl(runtime.getBaseUrl())
                 if (resolved != null || forceRefresh) {
                     cachedDynamicBaseUrl = resolved
                 }
@@ -385,7 +396,7 @@ internal class AidokuHttpSource(
                     val png = inlineImages[content.rid]
                     if (png != null) {
                         val token = "${sha256Hex(png)}_$idx"
-                        val outFile = File(inlineCacheDir, "$token.png")
+                        val outFile = resolveInlineCacheFile(inlineCacheDir, token)
                         if (!outFile.exists()) {
                             writeInlineImageAtomic(outFile, png)
                             pruneInlineCacheDir(protectFile = outFile)
@@ -481,24 +492,11 @@ internal class AidokuHttpSource(
         getImageUrl(page)
     }
 
-    override fun getMangaUrl(manga: SManga): String {
-        val candidate = manga.url
-        if (candidate.startsWith("http://", ignoreCase = true) || candidate.startsWith("https://", ignoreCase = true)) {
-            return candidate
-        }
-        val base = baseUrl.trimEnd('/')
-        val path = if (candidate.startsWith('/')) candidate else "/$candidate"
-        return "$base$path"
-    }
+    override fun getMangaUrl(manga: SManga): String = resolvePublicWebUrl(baseUrl, manga.url)
 
     override fun getChapterUrl(chapter: SChapter): String {
         val (_, chKey) = AidokuChapterKey.decode(chapter.url) ?: ("" to chapter.url)
-        if (chKey.startsWith("http://", ignoreCase = true) || chKey.startsWith("https://", ignoreCase = true)) {
-            return chKey
-        }
-        val base = baseUrl.trimEnd('/')
-        val path = if (chKey.startsWith('/')) chKey else "/$chKey"
-        return "$base$path"
+        return resolvePublicWebUrl(baseUrl, chKey)
     }
 
     fun close() {
@@ -507,6 +505,7 @@ internal class AidokuHttpSource(
             lastProcessedRawPage = null
         }
         runtime.close()
+        isolatedCookieJar.clear()
     }
 
     private fun resolveListings(allowDynamicWasm: Boolean = true): List<AidokuListing> {
@@ -618,10 +617,10 @@ internal class AidokuHttpSource(
 
             // 1. Inline canvas images returned directly by `get_page_list`
             AidokuPageDescriptor.extractInlineToken(origRequest)?.let { token ->
-                val sanitized = token.replace(Regex("[^A-Za-z0-9_-]"), "")
-                val file = File(inlineCacheDir, "$sanitized.png")
+                val file = resolveInlineCacheFileOrNull(inlineCacheDir, token)
+                    ?: throw IOException("Invalid inline Aidoku image token")
                 if (!file.isFile) {
-                    throw IOException("Missing inline Aidoku image $sanitized")
+                    throw IOException("Missing inline Aidoku image $token")
                 }
                 val bytes = file.readBytes()
                 return Response.Builder()
@@ -656,11 +655,24 @@ internal class AidokuHttpSource(
                         reqBuilder.url(parsed)
                     }
                     for ((k, v) in imgReq.headers) {
-                        if (!AidokuHostStore.isValidHeaderName(k)) continue
-                        val sanitized = AidokuHostStore.sanitizeHeaderValue(k, v) ?: continue
+                        if (!AidokuHostStore.isAllowedWasmHeader(k, v)) {
+                            throw AidokuSourceException("Invalid header from get_image_request")
+                        }
+                        val sanitized = AidokuHostStore.sanitizeHeaderValue(k, v)
+                            ?: throw AidokuSourceException("Invalid header from get_image_request")
                         reqBuilder.header(k, sanitized)
                     }
-                    effectiveRequest = reqBuilder.build()
+                    val builtRequest = reqBuilder.build()
+                    effectiveRequest = builtRequest.newBuilder()
+                        .tag(
+                            AidokuRequestOrigin::class.java,
+                            AidokuRequestOrigin(
+                                scheme = builtRequest.url.scheme,
+                                host = builtRequest.url.host,
+                                port = builtRequest.url.port,
+                            ),
+                        )
+                        .build()
                 }
             }
 
@@ -689,8 +701,19 @@ internal class AidokuHttpSource(
                 !pageTag.context.isNullOrEmpty() &&
                 requestNoRange.method.equals("GET", ignoreCase = true)
             val headersFingerprint = if (canReuseRawStrip) {
-                reqHeaders.entries.sortedBy { it.key.lowercase(Locale.ROOT) }
-                    .joinToString("\n") { "${it.key.lowercase(Locale.ROOT)}=${it.value}" }
+                val cookieSummary = isolatedCookieJar.loadForRequest(requestNoRange.url)
+                    .sortedWith(compareBy({ it.name }, { it.value }))
+                    .joinToString(";") { "${it.name}=${it.value}" }
+                buildString {
+                    append(
+                        reqHeaders.entries.sortedBy { it.key.lowercase(Locale.ROOT) }
+                            .joinToString("\n") { "${it.key.lowercase(Locale.ROOT)}=${it.value}" },
+                    )
+                    if (cookieSummary.isNotEmpty()) {
+                        append("\n__jar_cookies=")
+                        append(cookieSummary)
+                    }
+                }
             } else {
                 ""
             }
@@ -750,7 +773,10 @@ internal class AidokuHttpSource(
                 }
                 respHeaders = map
                 passthroughResponse = response
-                if (canReuseRawStrip && rawBytes.size <= MAX_CACHED_RAW_PAGE_BYTES) {
+                if (canReuseRawStrip &&
+                    rawBytes.size <= MAX_CACHED_RAW_PAGE_BYTES &&
+                    isRawStripCacheable(response)
+                ) {
                     synchronized(rawPageCacheLock) {
                         lastProcessedRawPage = SoftReference(
                             CachedRawPage(
@@ -804,6 +830,20 @@ internal class AidokuHttpSource(
                 .header("Content-Type", processed.mimeType)
                 .body(processed.bytes.toResponseBody(processedMediaType))
                 .build()
+        }
+
+        private fun isRawStripCacheable(response: Response): Boolean {
+            val cc = response.cacheControl
+            if (cc.noStore || cc.isPrivate) return false
+            for (vary in response.headers("Vary")) {
+                for (token in vary.split(',')) {
+                    val trimmed = token.trim()
+                    if (trimmed.isNotEmpty() && !trimmed.equals("Accept-Encoding", ignoreCase = true)) {
+                        return false
+                    }
+                }
+            }
+            return true
         }
     }
 
@@ -883,7 +923,61 @@ internal class AidokuHttpSource(
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val MAX_PROCESSED_IMAGE_BYTES = 32 * 1024 * 1024
         private const val MAX_CACHED_RAW_PAGE_BYTES = 24 * 1024 * 1024
-        private const val MAX_INLINE_CACHE_FILES = 256
+        private const val MAX_INLINE_CACHE_FILES = 128
         private const val MAX_INLINE_CACHE_BYTES = 64L * 1024 * 1024
+        private val INLINE_TOKEN_REGEX = Regex("^[A-Za-z0-9_-]{1,128}$")
+
+        internal fun sanitizeBaseUrl(raw: String?): String? {
+            if (raw.isNullOrBlank() || raw.any(Char::isISOControl)) return null
+            val parsed = raw.trim().toHttpUrlOrNull() ?: return null
+            if (
+                (parsed.scheme != "http" && parsed.scheme != "https") ||
+                parsed.host.isBlank() ||
+                parsed.username.isNotEmpty() ||
+                parsed.password.isNotEmpty() ||
+                parsed.encodedQuery != null ||
+                parsed.fragment != null
+            ) {
+                return null
+            }
+            return parsed.toString().trimEnd('/')
+        }
+
+        internal fun resolvePublicWebUrl(baseUrl: String, candidate: String): String {
+            val safeBase = sanitizeBaseUrl(baseUrl) ?: "https://localhost.invalid"
+            val trimmed = candidate.trim()
+            if (trimmed.isEmpty() || trimmed.any(Char::isISOControl)) {
+                return safeBase
+            }
+            if (trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                val parsed = trimmed.toHttpUrlOrNull()
+                if (parsed != null &&
+                    (parsed.scheme == "http" || parsed.scheme == "https") &&
+                    parsed.host.isNotBlank() &&
+                    parsed.username.isEmpty() &&
+                    parsed.password.isEmpty()
+                ) {
+                    return parsed.toString()
+                }
+                return safeBase
+            }
+            val path = if (trimmed.startsWith('/')) trimmed else "/$trimmed"
+            return "$safeBase$path"
+        }
+
+        internal fun resolveInlineCacheFileOrNull(cacheDir: File, token: String): File? {
+            if (!INLINE_TOKEN_REGEX.matches(token)) return null
+            val canonicalRoot = cacheDir.canonicalFile
+            val candidate = File(canonicalRoot, "$token.png").canonicalFile
+            val prefix = canonicalRoot.path.trimEnd(File.separatorChar) + File.separatorChar
+            return candidate.takeIf { it.path.startsWith(prefix) }
+        }
+
+        private fun resolveInlineCacheFile(cacheDir: File, token: String): File {
+            return resolveInlineCacheFileOrNull(cacheDir, token)
+                ?: throw IOException("Invalid inline cache token")
+        }
     }
 }

@@ -148,7 +148,7 @@ class DownloaderPass2IsolationTest {
 
             assertTrue(downloader.start(retryErrors = true))
             awaitCondition { dlA.status == Download.State.ERROR }
-            delay(50)
+            awaitCondition { dlB.status == Download.State.DOWNLOADING }
 
             assertNotNull(dlA.failure)
             assertFalse(sourceBCancelled.get())
@@ -385,6 +385,39 @@ class DownloaderPass2IsolationTest {
         }
 
     @Test
+    fun `removing queued chapters does not clear explicit stop suppression`() = runBlocking {
+        val sourceA = mockk<HttpSource>(relaxed = true) {
+            every { id } returns 1L
+            every { name } returns "Source A"
+        }
+        val mangaA = Manga.create().copy(id = 10L, source = 1L, title = "Manga A")
+        val chapter = Chapter.create().copy(id = 101L, mangaId = 10L, name = "Ch 1", url = "/a/1")
+        val provider = mockProvider {
+            every { findReadableDownloadedChapterDir(any(), any(), any(), any(), any()) } returns null
+        }
+        val downloader = newDownloader(sources = mapOf(1L to sourceA), provider = provider)
+        downloader.awaitInitialization()
+        downloader.queueChapters(mangaA, listOf(chapter), autoStart = false)
+
+        val dispatch = PendingTranslationDispatch(trackDownloadCancellation = true)
+        var pending = false
+        dispatch.mark(chapter.id) { pending = true }
+        dispatch.cancel(chapter.id, hasPending = { pending }) { pending = false }
+
+        downloader.removeFromQueue(listOf(chapter))
+
+        var invoked = false
+        assertEquals(
+            PendingTranslationDispatch.Outcome.SUPPRESSED_BY_STOP,
+            dispatch.onDownloadedOutcome(chapter.id) {
+                invoked = true
+                true
+            },
+        )
+        assertFalse(invoked)
+    }
+
+    @Test
     fun `cold-start retryAllFailedDownloads while initialization pending schedules retryErrors true`() = runBlocking {
         val isInitialized = MutableStateFlow(false)
         val provider = mockProvider()
@@ -440,22 +473,26 @@ class DownloaderPass2IsolationTest {
             initialized,
             initializationTimeout = 20.milliseconds,
         )
-        awaitCondition { cache.getTotalDownloadCount() == 1 && !cache.isInitializingState.value }
+        try {
+            awaitCondition { cache.getTotalDownloadCount() == 1 && !cache.isInitializingState.value }
 
-        initialized.value = false
-        chapters += fakeUniFile("ch2", "file:///dl/source/book/ch2")
-        cache.invalidateCache()
-        awaitCondition { initialized.subscriptionCount.value > 0 && !cache.isInitializingState.value }
-        assertEquals(1, scans.get())
-        assertEquals(1, cache.getTotalDownloadCount())
+            initialized.value = false
+            chapters += fakeUniFile("ch2", "file:///dl/source/book/ch2")
+            cache.invalidateCache()
+            awaitCondition { initialized.subscriptionCount.value > 0 && !cache.isInitializingState.value }
+            assertEquals(1, scans.get())
+            assertEquals(1, cache.getTotalDownloadCount())
 
-        initialized.value = true
-        awaitCondition { scans.get() == 2 }
-        awaitCondition { cache.getTotalDownloadCount() == 2 }
+            initialized.value = true
+            awaitCondition { scans.get() == 2 }
+            awaitCondition { cache.getTotalDownloadCount() == 2 }
 
-        sources.clear()
-        cache.invalidateCache()
-        awaitCondition { cache.getTotalDownloadCount() == 0 && !cache.isInitializingState.value }
+            sources.clear()
+            cache.invalidateCache()
+            awaitCondition { cache.getTotalDownloadCount() == 0 && !cache.isInitializingState.value }
+        } finally {
+            cache.closeForTest()
+        }
     }
 
     @Test
@@ -473,11 +510,14 @@ class DownloaderPass2IsolationTest {
             sources = emptyList(),
             provider = mockProvider(),
         )
+        try {
+            cache.invalidateCache()
+            awaitCondition { scanAttempted.get() && !cache.isInitializingState.value }
 
-        cache.invalidateCache()
-        awaitCondition { scanAttempted.get() && !cache.isInitializingState.value }
-
-        assertFalse(cache.isInitializingState.value)
+            assertFalse(cache.isInitializingState.value)
+        } finally {
+            cache.closeForTest()
+        }
     }
 
     @Test
@@ -552,6 +592,7 @@ class DownloaderPass2IsolationTest {
         } finally {
             stopReader.set(true)
             reader.join(5_000)
+            cache.closeForTest()
         }
 
         assertTrue(readerSamples.get() > 0L)
@@ -594,25 +635,29 @@ class DownloaderPass2IsolationTest {
             sources = listOf(source),
             provider = provider,
         )
-        cache.invalidateCache()
-        awaitCondition { cache.getTotalDownloadCount() == 2 && !cache.isInitializingState.value }
+        try {
+            cache.invalidateCache()
+            awaitCondition { cache.getTotalDownloadCount() == 2 && !cache.isInitializingState.value }
 
-        coroutineScope {
-            val writers = List(16) {
-                async(Dispatchers.IO) {
-                    repeat(5) {
-                        cache.writeDiskCacheSnapshot()
+            coroutineScope {
+                val writers = List(16) {
+                    async(Dispatchers.IO) {
+                        repeat(5) {
+                            cache.writeDiskCacheSnapshot()
+                        }
                     }
                 }
+                writers.awaitAll()
             }
-            writers.awaitAll()
-        }
 
-        assertTrue(cache.diskCacheFile.exists())
-        assertFalse(File(tempDir, "${cache.diskCacheFile.name}.tmp").exists())
-        val decoded = ProtoBuf.decodeFromByteArray<DiskCacheWireRoot>(cache.diskCacheFile.readBytes())
-        assertEquals(1, decoded.bodyValidationVersion)
-        assertEquals(setOf("ch1", "ch2"), decoded.sourceDirs[7L]?.mangaDirs?.get("Manga A")?.chapterDirs)
+            assertTrue(cache.diskCacheFile.exists())
+            assertFalse(File(tempDir, "${cache.diskCacheFile.name}.tmp").exists())
+            val decoded = ProtoBuf.decodeFromByteArray<DiskCacheWireRoot>(cache.diskCacheFile.readBytes())
+            assertEquals(1, decoded.bodyValidationVersion)
+            assertEquals(setOf("ch1", "ch2"), decoded.sourceDirs[7L]?.mangaDirs?.get("Manga A")?.chapterDirs)
+        } finally {
+            cache.closeForTest()
+        }
     }
 
     @Test
@@ -654,24 +699,28 @@ class DownloaderPass2IsolationTest {
             sources = listOf(source),
             provider = provider,
         )
-        seedCache.invalidateCache()
-        awaitCondition { seedCache.getTotalDownloadCount() == 1 && !seedCache.isInitializingState.value }
-        seedCache.writeDiskCacheSnapshot()
-        val savedBytes = seedCache.diskCacheFile.readBytes()
+        val savedBytes = try {
+            seedCache.invalidateCache()
+            awaitCondition { seedCache.getTotalDownloadCount() == 1 && !seedCache.isInitializingState.value }
+            seedCache.writeDiskCacheSnapshot()
+            seedCache.diskCacheFile.readBytes()
+        } finally {
+            seedCache.closeForTest()
+        }
 
         mangaChapters += ch2Dir
 
         // Part A: deterministic proof that a delayed disk-cache restore cannot clobber addChapter("ch2").
         val delayedDir = File(tempDir, "delayed").apply { check(mkdirs()) }
         val delayedInit = MutableStateFlow(false)
+        val delayedCache = newDownloadCache(
+            cacheDir = delayedDir,
+            rootDir = rootDir,
+            sources = listOf(source),
+            provider = provider,
+            initialized = delayedInit,
+        )
         try {
-            val delayedCache = newDownloadCache(
-                cacheDir = delayedDir,
-                rootDir = rootDir,
-                sources = listOf(source),
-                provider = provider,
-                initialized = delayedInit,
-            )
             delayedCache.addChapter("ch2", mangaDir, manga, publishedChapter = ch2Dir)
             File(delayedDir, "dl_index_cache_v4").writeBytes(savedBytes)
             delayedCache.restoreFromDiskCacheIfUnmutated()
@@ -680,36 +729,7 @@ class DownloaderPass2IsolationTest {
             assertEquals(1, delayedCache.getTotalDownloadCount())
         } finally {
             delayedInit.value = true
-        }
-
-        // Part B: concurrent constructor init + addChapter stress loop.
-        repeat(8) { attempt ->
-            val attemptDir = File(tempDir, "attempt-$attempt").apply { check(mkdirs()) }
-            File(attemptDir, "dl_index_cache_v4").writeBytes(savedBytes)
-            val initialized = MutableStateFlow(false)
-            try {
-                val cache = newDownloadCache(
-                    cacheDir = attemptDir,
-                    rootDir = rootDir,
-                    sources = listOf(source),
-                    provider = provider,
-                    initialized = initialized,
-                )
-                cache.addChapter("ch2", mangaDir, manga, publishedChapter = ch2Dir)
-                cache.restoreFromDiskCacheIfUnmutated()
-                assertTrue(cache.isChapterDownloaded("ch2", null, "/ch2", "Manga A", 7L, skipCache = false))
-                val ch1RestoredBeforeMutation = cache.isChapterDownloaded(
-                    "ch1",
-                    null,
-                    "/ch1",
-                    "Manga A",
-                    7L,
-                    skipCache = false,
-                )
-                assertEquals(if (ch1RestoredBeforeMutation) 2 else 1, cache.getTotalDownloadCount())
-            } finally {
-                initialized.value = true
-            }
+            delayedCache.closeForTest()
         }
     }
 

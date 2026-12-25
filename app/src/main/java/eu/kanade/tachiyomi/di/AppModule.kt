@@ -141,6 +141,7 @@ class AppModule(val app: Application) : InjektModule {
         addSingletonFactory { ModelDownloadManager(app) }
         addSingletonFactory { TranslationCache(app) }
         addSingletonFactory { MangaTranslationGlossaryStore(app.filesDir, get<Database>()) }
+        addSingletonFactory { eu.kanade.tachiyomi.data.translation.AidokuSeriesGlossaryStore(app.filesDir) }
         addSingletonFactory { TranslationEngineService(app) }
         addSingletonFactory { TranslationStatsStore(app) }
 

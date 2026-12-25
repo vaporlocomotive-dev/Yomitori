@@ -43,7 +43,7 @@ body:
       label: Crash logs
       description: |
         If you're experiencing crashes, if possible, go to the app's **More → Settings → Advanced** page, press **Share crash logs** and share the crash logs here.
-        For translation or night-reading problems, you can also turn on **Diagnostic log** on the same page, reproduce the problem, then press **Share diagnostic log** and attach it (it never contains API keys).
+        For translation or night-reading problems, you can also turn on **Diagnostic log** on the same page, reproduce the problem, then press **Share diagnostic log**. Review the files before sharing: logs can contain reading history, private URLs, credentials, and other sensitive information. Native crash attachments are binary and cannot be redacted as text. Remove sensitive files or details before posting publicly.
       placeholder: |
         You can upload the crash log file as an attachment, or paste the crash logs in plain text if needed.
 
@@ -96,7 +96,7 @@ body:
           required: true
         - label: I have updated the app to the [latest release](https://github.com/vaporlocomotive-dev/Yomitori/releases/latest).
           required: true
-        - label: If it's about translation or night reading, I have turned on the diagnostic log (**Settings → Advanced**), reproduced the problem, and attached the shared log (it never contains API keys).
+        - label: If I attach a diagnostic log, I have reviewed it and removed sensitive information before sharing it publicly.
           required: false
         - label: I have filled out all of the requested information in this form, including specific version numbers.
           required: true

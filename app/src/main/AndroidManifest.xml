@@ -181,6 +181,11 @@
                 android:resource="@xml/searchable" />
         </activity>
 
+        <activity-alias
+            android:name="${applicationId}.NotificationMainActivity"
+            android:exported="false"
+            android:targetActivity=".ui.main.MainActivity" />
+
         <activity
             android:name=".ui.reader.ReaderActivity"
             android:exported="false"
@@ -221,7 +226,6 @@
 
                 <data android:scheme="mihon" />
 
-                <data android:host="anilist-auth" />
                 <data android:host="bangumi-auth" />
                 <data android:host="mangabaka-auth" />
                 <data android:host="myanimelist-auth" />

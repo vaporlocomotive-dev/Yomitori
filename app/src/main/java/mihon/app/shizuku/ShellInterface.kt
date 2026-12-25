@@ -60,6 +60,15 @@ class ShellInterface : IShellInterface.Stub() {
 
     @SuppressLint("PrivateApi")
     override fun install(apk: AssetFileDescriptor, intentSender: IntentSender) {
+        installPackage(apk, intentSender, null)
+    }
+
+    @SuppressLint("PrivateApi")
+    override fun installPackage(
+        apk: AssetFileDescriptor,
+        intentSender: IntentSender,
+        expectedPackageName: String?,
+    ) {
         val pmInterface = Class.forName($$"android.content.pm.IPackageManager$Stub")
             .getMethod("asInterface", IBinder::class.java)
             .invoke(null, SystemServiceHelper.getSystemService("package"))
@@ -69,6 +78,7 @@ class ShellInterface : IShellInterface.Stub() {
             .invoke(pmInterface)
 
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+            expectedPackageName?.takeIf { it.isNotBlank() }?.let(::setAppPackageName)
             val installFlags = this::class.java.getField("installFlags")
             installFlags.set(
                 this,

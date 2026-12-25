@@ -79,6 +79,7 @@ internal class SharedPreferencesAidokuDefaultsBackend(
     }
 
     override fun get(key: String): AidokuDefaultValue? {
+        if (!AidokuDefaultsStore.isValidKey(key)) return null
         // Explicit runtime override blob takes precedence for non-UI keys
         val rtKey = RT_PREFIX + key
         if (key !in schemaTypes && prefs.contains(rtKey)) {
@@ -154,12 +155,17 @@ internal class SharedPreferencesAidokuDefaultsBackend(
     }
 
     override fun set(key: String, value: AidokuDefaultValue?) {
+        if (!AidokuDefaultsStore.isValidKey(key)) return
         val editor = prefs.edit()
         val rtKey = RT_PREFIX + key
         if (value == null) {
             editor.remove(key)
             editor.remove(rtKey)
             editor.apply()
+            return
+        }
+        val alreadyExists = prefs.contains(key) || prefs.contains(rtKey)
+        if (!alreadyExists && prefs.all.size >= AidokuDefaultsStore.MAX_KEYS_PER_SOURCE) {
             return
         }
 
@@ -295,6 +301,7 @@ internal class AidokuDefaultsStore(
     }
 
     fun getEncoded(key: String): ByteArray? {
+        if (!isValidKey(key)) return null
         return when (val value = backend.get(key)) {
             is AidokuDefaultValue.Data -> value.bytes
             is AidokuDefaultValue.Bool -> PostcardWriter(4).apply { writeBool(value.value) }.toByteArray()
@@ -309,6 +316,8 @@ internal class AidokuDefaultsStore(
     fun getRaw(key: String): AidokuDefaultValue? = backend.get(key)
 
     fun setFromWasm(key: String, kind: Int, data: ByteArray?): Boolean {
+        if (!isValidKey(key)) return false
+        if (data != null && data.size > MAX_VALUE_BYTES) return false
         return when (kind) {
             6 -> {
                 backend.set(key, null)
@@ -336,11 +345,13 @@ internal class AidokuDefaultsStore(
             }
             4 -> {
                 val s = data?.let { runCatching { AidokuPostcard.decodeString(it) }.getOrNull() } ?: return false
+                if ('\u0000' in s) return false
                 backend.set(key, AidokuDefaultValue.Str(s))
                 true
             }
             5 -> {
                 val list = data?.let { runCatching { AidokuPostcard.decodeStringList(it) }.getOrNull() } ?: return false
+                if (list.any { '\u0000' in it }) return false
                 backend.set(key, AidokuDefaultValue.StrList(list))
                 true
             }
@@ -411,6 +422,17 @@ internal class AidokuDefaultsStore(
     }
 
     companion object {
+        internal const val MAX_KEY_LENGTH = 256
+        internal const val MAX_VALUE_BYTES = 256 * 1024
+        internal const val MAX_KEYS_PER_SOURCE = 512
+
+        internal fun isValidKey(key: String): Boolean {
+            if (key.isBlank() || key.length > MAX_KEY_LENGTH) return false
+            if (key.startsWith(SharedPreferencesAidokuDefaultsBackend.RT_PREFIX)) return false
+            if (key.any { it.code < 0x20 || it.code == 0x7F }) return false
+            return true
+        }
+
         fun extractSettingDefault(def: AixSettingDef): AidokuDefaultValue? {
             val elem = def.default
             return when (def.type) {

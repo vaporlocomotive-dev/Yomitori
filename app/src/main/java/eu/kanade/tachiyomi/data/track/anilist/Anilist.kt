@@ -227,8 +227,6 @@ class Anilist(id: Long) : BaseTracker(id, "AniList"), DeletableTracker {
         )
     }
 
-    fun consumeOAuthState(state: String?): Boolean = api.consumeOAuthState(state)
-
     override fun logout() {
         super.logout()
         trackPreferences.trackToken(this).delete()

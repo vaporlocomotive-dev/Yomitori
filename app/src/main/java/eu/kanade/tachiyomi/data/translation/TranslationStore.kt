@@ -32,6 +32,7 @@ class TranslationStore(
 ) {
 
     private val preferences = context.getSharedPreferences("active_translations", Context.MODE_PRIVATE)
+    private val prefsLock = Any()
 
     /** Wait for pending apply() writes before an unrecoverable error can terminate the process. */
     internal fun flushPendingWrites() {
@@ -43,7 +44,10 @@ class TranslationStore(
      * 暫停旗標存非數字 key（[KEY_PAUSED]＝翻譯／重繪 pool、[KEY_PAUSED_NIGHT]＝夜讀 pool）；還原讀佇列時以
      * `as? String` 過濾掉、不會被當成佇列項。
      */
-    fun save(items: List<Saved>, paused: Boolean, nightPaused: Boolean, marks: PendingMarks = PendingMarks()) {
+    fun save(items: List<Saved>, paused: Boolean, nightPaused: Boolean, marks: PendingMarks = PendingMarks()) =
+        synchronized(prefsLock) { saveLocked(items, paused, nightPaused, marks) }
+
+    private fun saveLocked(items: List<Saved>, paused: Boolean, nightPaused: Boolean, marks: PendingMarks) {
         val encodedItems = items.mapIndexed { index, it ->
             val obj = TranslationObject(
                 it.mangaId,
@@ -63,12 +67,21 @@ class TranslationStore(
         }
         val pendingTranslate = encodeMarks(marks.translate)
         val pendingNight = encodeMarks(marks.night)
+        val pendingBatchTranslate = encodeMarks(marks.batchTranslate)
+        val hasBatch = pendingBatchTranslate.isNotEmpty()
         val stored = preferences.all
-        val unchanged = stored.size == encodedItems.size + 4 &&
+        val expectedSize = encodedItems.size + 4 + if (hasBatch) 1 else 0
+        val batchMatches = if (hasBatch) {
+            stored[KEY_PENDING_BATCH_TRANSLATE] == pendingBatchTranslate
+        } else {
+            KEY_PENDING_BATCH_TRANSLATE !in stored
+        }
+        val unchanged = stored.size == expectedSize &&
             stored[KEY_PAUSED] == paused &&
             stored[KEY_PAUSED_NIGHT] == nightPaused &&
             stored[KEY_PENDING_TRANSLATE] == pendingTranslate &&
             stored[KEY_PENDING_NIGHT] == pendingNight &&
+            batchMatches &&
             encodedItems.withIndex().all { (index, value) -> stored[index.toString()] == value }
         if (unchanged) {
             // Keep the asynchronous disk retry path without changing the memory generation.
@@ -82,6 +95,9 @@ class TranslationStore(
             // Exact snapshot comparison above also detects unknown or stale keys.
             putStringSet(KEY_PENDING_TRANSLATE, pendingTranslate)
             putStringSet(KEY_PENDING_NIGHT, pendingNight)
+            if (hasBatch) {
+                putStringSet(KEY_PENDING_BATCH_TRANSLATE, pendingBatchTranslate)
+            }
             encodedItems.forEachIndexed { index, value -> putString(index.toString(), value) }
         }
     }
@@ -138,13 +154,39 @@ class TranslationStore(
     fun restorePendingMarks(notBefore: Long): PendingMarks = PendingMarks(
         translate = decodeMarks(preferences.getStringSet(KEY_PENDING_TRANSLATE, null), notBefore),
         night = decodeMarks(preferences.getStringSet(KEY_PENDING_NIGHT, null), notBefore),
+        batchTranslate = decodeMarks(preferences.getStringSet(KEY_PENDING_BATCH_TRANSLATE, null), notBefore),
     )
 
-    /** 「下載完要翻」[translate]、「下載完要產生夜讀版」[night] 兩組標記：章 id → 標記時間（epoch ms）。 */
+    /** 「下載完要翻」[translate]、「下載完要產生夜讀版」[night]、批次下載後翻譯 [batchTranslate] 標記：章 id → 時間（epoch ms）。 */
     data class PendingMarks(
         val translate: Map<Long, Long> = emptyMap(),
         val night: Map<Long, Long> = emptyMap(),
+        val batchTranslate: Map<Long, Long> = emptyMap(),
     )
+
+    enum class PendingMarkKind { TRANSLATE, NIGHT, BATCH_TRANSLATE }
+
+    private fun markKey(kind: PendingMarkKind): String = when (kind) {
+        PendingMarkKind.TRANSLATE -> KEY_PENDING_TRANSLATE
+        PendingMarkKind.NIGHT -> KEY_PENDING_NIGHT
+        PendingMarkKind.BATCH_TRANSLATE -> KEY_PENDING_BATCH_TRANSLATE
+    }
+
+    fun hasPendingMark(kind: PendingMarkKind, chapterId: Long): Boolean = synchronized(prefsLock) {
+        val raw = preferences.getStringSet(markKey(kind), null) ?: return@synchronized false
+        raw.any { it.substringBefore(':').toLongOrNull() == chapterId }
+    }
+
+    /** Persistently removes one pending mark before or after restore without rewriting the queue snapshot. */
+    fun removePendingMark(kind: PendingMarkKind, chapterId: Long) = synchronized(prefsLock) {
+        val key = markKey(kind)
+        val raw = preferences.getStringSet(key, null) ?: return@synchronized
+        val filtered = raw.filterTo(HashSet()) { it.substringBefore(':').toLongOrNull() != chapterId }
+        if (filtered.size == raw.size) return@synchronized
+        val editor = preferences.edit()
+        if (filtered.isEmpty()) editor.remove(key) else editor.putStringSet(key, filtered)
+        check(editor.commit()) { "Unable to persist pending mark removal" }
+    }
 
     private fun deserialize(string: String): TranslationObject? =
         try {
@@ -204,6 +246,7 @@ class TranslationStore(
         private const val KEY_PAUSED_NIGHT = "paused_night"
         private const val KEY_PENDING_TRANSLATE = "pending_translate"
         private const val KEY_PENDING_NIGHT = "pending_night"
+        private const val KEY_PENDING_BATCH_TRANSLATE = "pending_batch_translate"
     }
 }
 

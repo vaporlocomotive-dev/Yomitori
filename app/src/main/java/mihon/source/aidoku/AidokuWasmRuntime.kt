@@ -152,13 +152,17 @@ internal class AidokuWasmRuntime(
         closed = true
         cancelInFlightNetworkCalls()
         parallelExecutor.shutdownNow()
-        if (lock.tryLock()) {
-            try {
-                hostStore.clearAll()
-                instance = null
-            } finally {
-                lock.unlock()
+        try {
+            if (lock.tryLock(2, TimeUnit.SECONDS)) {
+                try {
+                    hostStore.clearAll()
+                    instance = null
+                } finally {
+                    lock.unlock()
+                }
             }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
     }
 
@@ -185,16 +189,18 @@ internal class AidokuWasmRuntime(
         filters: List<AidokuFilterValue>,
     ): AidokuMangaPageResult = withWasmCall { inst ->
         val fn = inst.exports().function("get_search_manga_list")
-        val queryRid = query?.takeIf { it.isNotEmpty() }?.let {
-            hostStore.put(AidokuStoreItem.Str(it))
-        } ?: -1
-        val filtersRid = hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodeFilterValues(filters)))
+        var queryRid = -1
+        var filtersRid = -1
         try {
+            queryRid = query?.takeIf { it.isNotEmpty() }?.let {
+                hostStore.put(AidokuStoreItem.Str(it))
+            } ?: -1
+            filtersRid = hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodeFilterValues(filters)))
             val ptr = fn.apply(queryRid.toLong(), page.toLong(), filtersRid.toLong())[0].toInt()
             decodeResult(inst, ptr) { bytes -> AidokuPostcard.decodeMangaPageResult(bytes) }
         } finally {
             if (queryRid > 0) hostStore.remove(queryRid)
-            hostStore.remove(filtersRid)
+            if (filtersRid > 0) hostStore.remove(filtersRid)
         }
     }
 
@@ -221,8 +227,9 @@ internal class AidokuWasmRuntime(
         withWasmCall { inst ->
             val fn = inst.exports().function("get_page_list")
             val mangaRid = hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodeManga(manga)))
-            val chapterRid = hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodeChapter(chapter)))
+            var chapterRid = -1
             try {
+                chapterRid = hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodeChapter(chapter)))
                 val ptr = fn.apply(mangaRid.toLong(), chapterRid.toLong())[0].toInt()
                 val pages = decodeResult(inst, ptr) { bytes -> AidokuPostcard.decodePages(bytes) }
                 val inlineImages = LinkedHashMap<Int, ByteArray>()
@@ -240,16 +247,18 @@ internal class AidokuWasmRuntime(
                 pages to inlineImages
             } finally {
                 hostStore.remove(mangaRid)
-                hostStore.remove(chapterRid)
+                if (chapterRid > 0) hostStore.remove(chapterRid)
             }
         }
 
     fun getImageRequest(url: String, context: Map<String, String>?): AidokuImageRequest = withWasmCall { inst ->
         val fn = inst.exports().function("get_image_request")
         val urlRid = hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodeString(url)))
-        val ctxRid =
-            context?.let { hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodePageContext(it))) } ?: -1
+        var ctxRid = -1
         try {
+            ctxRid = context?.let {
+                hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodePageContext(it)))
+            } ?: -1
             val resultRid = decodeResult(inst, fn.apply(urlRid.toLong(), ctxRid.toLong())[0].toInt()) { bytes ->
                 AidokuPostcard.decodeI32(bytes)
             }
@@ -321,23 +330,27 @@ internal class AidokuWasmRuntime(
         try {
             outImage = withWasmCall { inst ->
                 val fn = inst.exports().function(fnName)
-                val inputImageRid = hostStore.put(AidokuStoreItem.ImageItem(img))
+                // AidokuHostStore.put releases the item when it rejects it, so ownership is considered
+                // transferred for the outer finally even when this call throws.
                 storedInHost = true
-                val imageResponse = AidokuImageResponse(
-                    code = statusCode,
-                    headers = responseHeaders,
-                    request = AidokuImageRequest(url = requestUrl, headers = requestHeaders),
-                    imageRid = inputImageRid,
-                )
-                val responseRid = hostStore.put(
-                    AidokuStoreItem.RawBytes(AidokuPostcard.encodeImageResponse(imageResponse)),
-                )
-                val ctxRid = if (includeContext && context != null) {
-                    hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodePageContext(context)))
-                } else {
-                    -1
-                }
+                val inputImageRid = hostStore.put(AidokuStoreItem.ImageItem(img))
+                var responseRid = -1
+                var ctxRid = -1
                 try {
+                    val imageResponse = AidokuImageResponse(
+                        code = statusCode,
+                        headers = responseHeaders,
+                        request = AidokuImageRequest(url = requestUrl, headers = requestHeaders),
+                        imageRid = inputImageRid,
+                    )
+                    responseRid = hostStore.put(
+                        AidokuStoreItem.RawBytes(AidokuPostcard.encodeImageResponse(imageResponse)),
+                    )
+                    ctxRid = if (includeContext && context != null) {
+                        hostStore.put(AidokuStoreItem.RawBytes(AidokuPostcard.encodePageContext(context)))
+                    } else {
+                        -1
+                    }
                     val rawResult = if (includeContext) {
                         fn.apply(responseRid.toLong(), ctxRid.toLong())[0].toInt()
                     } else {
@@ -351,7 +364,7 @@ internal class AidokuWasmRuntime(
                     } ?: throw AidokuSourceException("$fnName returned invalid image descriptor $outRid")
                     outItem.image
                 } finally {
-                    hostStore.remove(responseRid)
+                    if (responseRid > 0) hostStore.remove(responseRid)
                     if (ctxRid > 0) hostStore.remove(ctxRid)
                     hostStore.remove(inputImageRid)
                 }
@@ -509,16 +522,22 @@ internal class AidokuWasmRuntime(
         try {
             val first4 = readInt(memory, ptr)
             if (first4 == -1) {
-                val totalLen = readInt(memory, ptr + 8)
-                val msgLen = (totalLen - 12).coerceAtLeast(0).coerceAtMost(MAX_MEMORY_SLICE)
-                val msg = if (msgLen == 0) "" else readBytes(memory, ptr + 12, msgLen).toString(Charsets.UTF_8)
+                val lenPtr = safeGuestOffset(ptr, 8)
+                    ?: throw AidokuSourceException("WASM result pointer overflow (ptr=$ptr)")
+                val msgPtr = safeGuestOffset(ptr, 12)
+                    ?: throw AidokuSourceException("WASM result pointer overflow (ptr=$ptr)")
+                val totalLen = readInt(memory, lenPtr)
+                val msgLen = safeErrorMessageLength(totalLen)
+                val msg = if (msgLen == 0) "" else readBytes(memory, msgPtr, msgLen).toString(Charsets.UTF_8)
                 throw AidokuSourceException(msg.ifBlank { "Source error ($aidokuId)" }, errorCode = -1)
             }
-            if (first4 < 8) {
+            if (first4 < 8 || first4 > MAX_MEMORY_SLICE) {
                 throw AidokuSourceException("Malformed result buffer length $first4 from $aidokuId")
             }
+            val payloadPtr = safeGuestOffset(ptr, 8)
+                ?: throw AidokuSourceException("WASM result pointer overflow (ptr=$ptr)")
             val payloadLen = first4 - 8
-            val payload = if (payloadLen == 0) ByteArray(0) else readBytes(memory, ptr + 8, payloadLen)
+            val payload = if (payloadLen == 0) ByteArray(0) else readBytes(memory, payloadPtr, payloadLen)
             return decoder(payload)
         } finally {
             try {
@@ -611,24 +630,26 @@ internal class AidokuWasmRuntime(
         return built
     }
 
-    private fun checkBounds(memory: Memory, ptr: Int, len: Int): Boolean {
-        if (len < 0 || len > MAX_MEMORY_SLICE) return false
-        if (len == 0 && ptr >= 0) return true
-        if (ptr < 0) return false
+    private fun checkBounds(memory: Memory, ptr: Int, len: Int, maxLen: Int = MAX_MEMORY_SLICE): Boolean {
         val total = memory.pages().toLong() * Memory.PAGE_SIZE.toLong()
-        return ptr.toLong() + len.toLong() <= total
+        return isMemoryRangeValid(ptr = ptr, len = len, totalMemoryBytes = total, maxLen = maxLen)
     }
 
-    private fun readBytes(memory: Memory, ptr: Int, len: Int): ByteArray {
-        if (len == 0) return ByteArray(0)
-        if (!checkBounds(memory, ptr, len)) {
+    private fun readBytes(memory: Memory, ptr: Int, len: Int, maxLen: Int = MAX_MEMORY_SLICE): ByteArray {
+        if (len == 0) {
+            if (!checkBounds(memory, ptr, 0, maxLen)) {
+                throw AidokuSourceException("WASM memory read out of bounds (ptr=$ptr, len=0)")
+            }
+            return ByteArray(0)
+        }
+        if (!checkBounds(memory, ptr, len, maxLen)) {
             throw AidokuSourceException("WASM memory read out of bounds (ptr=$ptr, len=$len)")
         }
         return memory.readBytes(ptr, len)
     }
 
-    private fun readString(memory: Memory, ptr: Int, len: Int): String? {
-        if (!checkBounds(memory, ptr, len)) return null
+    private fun readString(memory: Memory, ptr: Int, len: Int, maxLen: Int = MAX_SHORT_STRING_SLICE): String? {
+        if (!checkBounds(memory, ptr, len, maxLen)) return null
         if (len == 0) return ""
         return String(memory.readBytes(ptr, len), Charsets.UTF_8)
     }
@@ -657,13 +678,14 @@ internal class AidokuWasmRuntime(
     /**
      * Reads an `encode`-style buffer pointed to by `valuePtr` (layout: totalLen i32 LE, cap i32 LE, payload...).
      */
-    private fun readEncodedArgBytes(memory: Memory, valuePtr: Int): ByteArray? {
-        if (!checkBounds(memory, valuePtr, 8)) return null
+    private fun readEncodedArgBytes(memory: Memory, valuePtr: Int, maxLen: Int = MAX_MEMORY_SLICE): ByteArray? {
+        if (!checkBounds(memory, valuePtr, 8, maxLen)) return null
         val totalLen = memory.readInt(valuePtr)
-        if (totalLen < 8 || totalLen > MAX_MEMORY_SLICE) return null
+        if (totalLen < 8 || totalLen > maxLen) return null
+        val payloadPtr = safeGuestOffset(valuePtr, 8) ?: return null
         val payloadLen = totalLen - 8
-        if (!checkBounds(memory, valuePtr + 8, payloadLen)) return null
-        return if (payloadLen == 0) ByteArray(0) else memory.readBytes(valuePtr + 8, payloadLen)
+        if (!checkBounds(memory, payloadPtr, payloadLen, maxLen)) return null
+        return if (payloadLen == 0) ByteArray(0) else memory.readBytes(payloadPtr, payloadLen)
     }
 
     private fun fn(
@@ -697,10 +719,10 @@ internal class AidokuWasmRuntime(
                 throw AidokuWasmAbortException(lastAbortMessage ?: "abort() called")
             },
             fn("env", "print", listOf(i32, i32), none) { inst, args ->
-                val msg = readString(inst.memory(), args[0].toInt(), args[1].toInt())
+                val msg = readString(inst.memory(), args[0].toInt(), args[1].toInt(), MAX_PRINT_STRING_SLICE)
                 if (msg != null) {
-                    lastAbortMessage = msg
-                    logcat(LogPriority.DEBUG) { "Aidoku[$aidokuId]: $msg" }
+                    lastAbortMessage = msg.take(1024)
+                    logcat(LogPriority.DEBUG) { "Aidoku[$aidokuId]: ${msg.take(1024)}" }
                 }
                 longArrayOf()
             },
@@ -821,7 +843,9 @@ internal class AidokuWasmRuntime(
                     ?: return@fn longArrayOf(AidokuHostStore.NET_ERR_INVALID_STRING.toLong())
                 val v = readString(mem, args[3].toInt(), args[4].toInt())
                     ?: return@fn longArrayOf(AidokuHostStore.NET_ERR_INVALID_STRING.toLong())
-                req.headers[k] = v
+                if (!hostStore.setRequestHeader(req, k, v)) {
+                    return@fn longArrayOf(AidokuHostStore.NET_ERR_INVALID_STRING.toLong())
+                }
                 longArrayOf(0L)
             },
             fn("net", "set_body", listOf(i32, i32, i32), listOf(i32)) { inst, args ->
@@ -834,7 +858,9 @@ internal class AidokuWasmRuntime(
                 } else {
                     return@fn longArrayOf(AidokuHostStore.NET_ERR_INVALID_STRING.toLong())
                 }
-                req.body = body
+                if (!hostStore.setRequestBody(req, body)) {
+                    return@fn longArrayOf(AidokuHostStore.NET_ERR_REQUEST.toLong())
+                }
                 longArrayOf(0L)
             },
             fn("net", "set_timeout", listOf(i32, f64), listOf(i32)) { _, args ->
@@ -857,7 +883,11 @@ internal class AidokuWasmRuntime(
                 if (count < 0 || count > 1024 || !checkBounds(mem, ridsPtr, count * 4)) {
                     return@fn longArrayOf(AidokuHostStore.NET_ERR_INVALID_DESCRIPTOR.toLong())
                 }
-                val rids = IntArray(count) { i -> mem.readInt(ridsPtr + i * 4) }
+                val rids = IntArray(count) { i ->
+                    val slot = safeGuestOffset(ridsPtr, i * 4)
+                        ?: return@fn longArrayOf(AidokuHostStore.NET_ERR_INVALID_DESCRIPTOR.toLong())
+                    mem.readInt(slot)
+                }
                 val seenRids = HashSet<Int>(count)
                 val items = rids.map { rid ->
                     if (seenRids.add(rid)) {
@@ -896,7 +926,9 @@ internal class AidokuWasmRuntime(
                             AidokuHostStore.NET_ERR_REQUEST
                         }
                         if (code != 0) anyError = true
-                        if (!writeI32(mem, ridsPtr + i * 4, code)) {
+                        val slot = safeGuestOffset(ridsPtr, i * 4)
+                            ?: return@fn longArrayOf(AidokuHostStore.NET_ERR_FAILED_MEMORY_WRITE.toLong())
+                        if (!writeI32(mem, slot, code)) {
                             return@fn longArrayOf(AidokuHostStore.NET_ERR_FAILED_MEMORY_WRITE.toLong())
                         }
                     }
@@ -983,10 +1015,10 @@ internal class AidokuWasmRuntime(
             // =========================================================
             fn("html", "parse", listOf(i32, i32, i32, i32), listOf(i32)) { inst, args ->
                 val mem = inst.memory()
-                val htmlStr = readString(mem, args[0].toInt(), args[1].toInt())
+                val htmlStr = readString(mem, args[0].toInt(), args[1].toInt(), MAX_HTML_STRING_SLICE)
                     ?: return@fn longArrayOf(-2L)
                 val baseUrl = if (args[3].toInt() > 0) {
-                    readString(mem, args[2].toInt(), args[3].toInt()) ?: ""
+                    readString(mem, args[2].toInt(), args[3].toInt(), MAX_SHORT_STRING_SLICE) ?: ""
                 } else {
                     ""
                 }
@@ -995,10 +1027,10 @@ internal class AidokuWasmRuntime(
             },
             fn("html", "parse_fragment", listOf(i32, i32, i32, i32), listOf(i32)) { inst, args ->
                 val mem = inst.memory()
-                val htmlStr = readString(mem, args[0].toInt(), args[1].toInt())
+                val htmlStr = readString(mem, args[0].toInt(), args[1].toInt(), MAX_HTML_STRING_SLICE)
                     ?: return@fn longArrayOf(-2L)
                 val baseUrl = if (args[3].toInt() > 0) {
-                    readString(mem, args[2].toInt(), args[3].toInt()) ?: ""
+                    readString(mem, args[2].toInt(), args[3].toInt(), MAX_SHORT_STRING_SLICE) ?: ""
                 } else {
                     ""
                 }
@@ -1006,7 +1038,7 @@ internal class AidokuWasmRuntime(
                 longArrayOf(hostStore.put(AidokuStoreItem.HtmlDoc(doc, baseUrl)).toLong())
             },
             fn("html", "escape", listOf(i32, i32), listOf(i32)) { inst, args ->
-                val text = readString(inst.memory(), args[0].toInt(), args[1].toInt())
+                val text = readString(inst.memory(), args[0].toInt(), args[1].toInt(), MAX_HTML_STRING_SLICE)
                     ?: return@fn longArrayOf(-2L)
                 val escaped = buildString(text.length) {
                     for (c in text) {
@@ -1022,7 +1054,7 @@ internal class AidokuWasmRuntime(
                 longArrayOf(hostStore.put(AidokuStoreItem.Str(escaped)).toLong())
             },
             fn("html", "unescape", listOf(i32, i32), listOf(i32)) { inst, args ->
-                val text = readString(inst.memory(), args[0].toInt(), args[1].toInt())
+                val text = readString(inst.memory(), args[0].toInt(), args[1].toInt(), MAX_HTML_STRING_SLICE)
                     ?: return@fn longArrayOf(-2L)
                 val unescaped = JsoupParser.unescapeEntities(text, false)
                 longArrayOf(hostStore.put(AidokuStoreItem.Str(unescaped)).toLong())
@@ -1073,25 +1105,29 @@ internal class AidokuWasmRuntime(
                 longArrayOf(0L)
             },
             fn("html", "set_text", listOf(i32, i32, i32), listOf(i32)) { inst, args ->
-                val text = readString(inst.memory(), args[1].toInt(), args[2].toInt()) ?: return@fn longArrayOf(-2L)
+                val text = readString(inst.memory(), args[1].toInt(), args[2].toInt(), MAX_HTML_STRING_SLICE)
+                    ?: return@fn longArrayOf(-2L)
                 val el = resolveSingleElement(args[0].toInt())?.first ?: return@fn longArrayOf(-1L)
                 el.text(text)
                 longArrayOf(0L)
             },
             fn("html", "set_html", listOf(i32, i32, i32), listOf(i32)) { inst, args ->
-                val htmlStr = readString(inst.memory(), args[1].toInt(), args[2].toInt()) ?: return@fn longArrayOf(-2L)
+                val htmlStr = readString(inst.memory(), args[1].toInt(), args[2].toInt(), MAX_HTML_STRING_SLICE)
+                    ?: return@fn longArrayOf(-2L)
                 val el = resolveSingleElement(args[0].toInt())?.first ?: return@fn longArrayOf(-1L)
                 el.html(htmlStr)
                 longArrayOf(0L)
             },
             fn("html", "prepend", listOf(i32, i32, i32), listOf(i32)) { inst, args ->
-                val htmlStr = readString(inst.memory(), args[1].toInt(), args[2].toInt()) ?: return@fn longArrayOf(-2L)
+                val htmlStr = readString(inst.memory(), args[1].toInt(), args[2].toInt(), MAX_HTML_STRING_SLICE)
+                    ?: return@fn longArrayOf(-2L)
                 val el = resolveSingleElement(args[0].toInt())?.first ?: return@fn longArrayOf(-1L)
                 el.prepend(htmlStr)
                 longArrayOf(0L)
             },
             fn("html", "append", listOf(i32, i32, i32), listOf(i32)) { inst, args ->
-                val htmlStr = readString(inst.memory(), args[1].toInt(), args[2].toInt()) ?: return@fn longArrayOf(-2L)
+                val htmlStr = readString(inst.memory(), args[1].toInt(), args[2].toInt(), MAX_HTML_STRING_SLICE)
+                    ?: return@fn longArrayOf(-2L)
                 val el = resolveSingleElement(args[0].toInt())?.first ?: return@fn longArrayOf(-1L)
                 el.append(htmlStr)
                 longArrayOf(0L)
@@ -1594,7 +1630,35 @@ internal class AidokuWasmRuntime(
     }
 
     companion object {
-        private const val MAX_MEMORY_SLICE = 32 * 1024 * 1024
+        internal const val MAX_MEMORY_SLICE = 32 * 1024 * 1024
+        internal const val MAX_HTML_STRING_SLICE = 16 * 1024 * 1024
+        internal const val MAX_SHORT_STRING_SLICE = 64 * 1024
+        internal const val MAX_PRINT_STRING_SLICE = 8 * 1024
+        internal const val MAX_ERROR_MESSAGE_BYTES = 16 * 1024
         internal const val MAX_WASM_PAGES = 2048 // 128 MiB
+
+        internal fun safeGuestOffset(base: Int, delta: Int): Int? {
+            if (base < 0 || delta < 0) return null
+            val sum = base.toLong() + delta.toLong()
+            return if (sum > Int.MAX_VALUE.toLong()) null else sum.toInt()
+        }
+
+        internal fun isMemoryRangeValid(
+            ptr: Int,
+            len: Int,
+            totalMemoryBytes: Long,
+            maxLen: Int = MAX_MEMORY_SLICE,
+        ): Boolean {
+            if (ptr < 0 || len < 0 || maxLen < 0 || len > maxLen || totalMemoryBytes < 0L) return false
+            if (len == 0) {
+                return totalMemoryBytes == 0L || ptr.toLong() <= totalMemoryBytes
+            }
+            val end = ptr.toLong() + len.toLong()
+            return end <= Int.MAX_VALUE.toLong() && end <= totalMemoryBytes
+        }
+
+        internal fun safeErrorMessageLength(totalLen: Int): Int {
+            return (totalLen.toLong() - 12L).coerceIn(0L, MAX_ERROR_MESSAGE_BYTES.toLong()).toInt()
+        }
     }
 }

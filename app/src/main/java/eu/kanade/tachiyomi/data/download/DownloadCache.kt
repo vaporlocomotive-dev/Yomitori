@@ -14,6 +14,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -658,6 +659,10 @@ class DownloadCache(
                 }
             }
         }
+    }
+
+    internal suspend fun closeForTest() {
+        scope.coroutineContext[Job]?.cancelAndJoin()
     }
 
     internal suspend fun writeDiskCacheSnapshot() {

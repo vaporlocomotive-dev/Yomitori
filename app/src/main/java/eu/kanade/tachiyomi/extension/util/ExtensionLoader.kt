@@ -22,6 +22,8 @@ import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.injectLazy
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
 
 /**
  * Class that handles the loading of the extensions. Supports two kinds of extensions:
@@ -63,8 +65,31 @@ internal object ExtensionLoader {
         (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) PackageManager.GET_SIGNING_CERTIFICATES else 0)
 
     private const val PRIVATE_EXTENSION_EXTENSION = "ext"
+    private const val MAX_PACKAGE_NAME_LENGTH = 255
+    private val ANDROID_PACKAGE_NAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")
 
     private fun getPrivateExtensionDir(context: Context) = File(context.filesDir, "exts")
+
+    internal fun isValidExtensionPackageName(pkgName: String): Boolean {
+        return pkgName.length <= MAX_PACKAGE_NAME_LENGTH && ANDROID_PACKAGE_NAME_REGEX.matches(pkgName)
+    }
+
+    internal fun resolvePrivateExtensionFile(privateDir: File, pkgName: String): File? {
+        if (!isValidExtensionPackageName(pkgName)) return null
+        val target = File(privateDir, "$pkgName.$PRIVATE_EXTENSION_EXTENSION")
+        return try {
+            val canonicalDir = privateDir.canonicalFile
+            val targetPath = target.toPath()
+            if (Files.isSymbolicLink(targetPath)) return null
+            val canonicalTarget = target.canonicalFile
+            if (canonicalTarget.parentFile != canonicalDir) return null
+            canonicalTarget
+        } catch (_: IOException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        }
+    }
 
     fun installPrivateExtensionFile(context: Context, file: File): Boolean {
         val extension = context.packageManager.getPackageArchiveInfo(file.absolutePath, PACKAGE_FLAGS)
@@ -92,7 +117,7 @@ internal object ExtensionLoader {
             }
         }
 
-        val target = File(getPrivateExtensionDir(context), "${extension.packageName}.$PRIVATE_EXTENSION_EXTENSION")
+        val target = resolvePrivateExtensionFile(getPrivateExtensionDir(context), extension.packageName) ?: return false
         return try {
             target.delete()
             file.copyAndSetReadOnlyTo(target, overwrite = true)
@@ -110,7 +135,7 @@ internal object ExtensionLoader {
     }
 
     fun uninstallPrivateExtension(context: Context, pkgName: String) {
-        File(getPrivateExtensionDir(context), "$pkgName.$PRIVATE_EXTENSION_EXTENSION").delete()
+        resolvePrivateExtensionFile(getPrivateExtensionDir(context), pkgName)?.delete()
     }
 
     fun validateDownloadedExtensionApk(
@@ -118,6 +143,7 @@ internal object ExtensionLoader {
         apkFile: File,
         expectedPkgName: String,
         expectedSignatureHash: String? = null,
+        expectedVersionCode: Long? = null,
     ): Boolean {
         if (!apkFile.isFile || apkFile.length() <= 0L) return false
         val pkgInfo = context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, PACKAGE_FLAGS)
@@ -127,6 +153,7 @@ internal object ExtensionLoader {
             currentExtension = currentExtension,
             expectedPkgName = expectedPkgName,
             expectedSignatureHash = expectedSignatureHash,
+            expectedVersionCode = expectedVersionCode,
         )
     }
 
@@ -135,6 +162,7 @@ internal object ExtensionLoader {
         currentExtension: PackageInfo?,
         expectedPkgName: String,
         expectedSignatureHash: String? = null,
+        expectedVersionCode: Long? = null,
         signaturesProvider: (PackageInfo) -> List<String>? = ::getSignatures,
         versionCodeProvider: (PackageInfo) -> Long = PackageInfoCompat::getLongVersionCode,
     ): Boolean {
@@ -146,6 +174,10 @@ internal object ExtensionLoader {
             logcat(LogPriority.ERROR) {
                 "Extension package mismatch: expected=$expectedPkgName actual=${pkgInfo.packageName}"
             }
+            return false
+        }
+        if (expectedVersionCode != null && versionCodeProvider(pkgInfo) != expectedVersionCode) {
+            logcat(LogPriority.ERROR) { "Downloaded extension version does not match selected version." }
             return false
         }
         val extensionSignatures = signaturesProvider(pkgInfo)
@@ -251,8 +283,8 @@ internal object ExtensionLoader {
     }
 
     private fun getExtensionInfoFromPkgName(context: Context, pkgName: String): ExtensionInfo? {
-        val privateExtensionFile = File(getPrivateExtensionDir(context), "$pkgName.$PRIVATE_EXTENSION_EXTENSION")
-        val privatePkg = if (privateExtensionFile.isFile) {
+        val privateExtensionFile = resolvePrivateExtensionFile(getPrivateExtensionDir(context), pkgName)
+        val privatePkg = if (privateExtensionFile != null && privateExtensionFile.isFile) {
             context.packageManager.getPackageArchiveInfo(privateExtensionFile.absolutePath, PACKAGE_FLAGS)
                 ?.takeIf { isPackageAnExtension(it) }
                 ?.let {

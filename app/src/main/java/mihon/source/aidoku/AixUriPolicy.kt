@@ -79,6 +79,41 @@ internal object AixUriPolicy {
         }
     }
 
+    fun isAllowedAixSourceUri(context: Context, uri: Uri?): Boolean {
+        return isAllowedAixSourceUri(
+            context = context,
+            uri = uri,
+            myUidProvider = Process::myUid,
+            providerOwnershipResolver = { authority ->
+                resolveProviderInfo(context, authority)?.let { info ->
+                    ProviderOwnership(
+                        packageName = info.packageName,
+                        uid = info.applicationInfo?.uid,
+                    )
+                }
+            },
+        )
+    }
+
+    internal fun isAllowedAixSourceUri(
+        context: Context,
+        uri: Uri?,
+        myUidProvider: () -> Int,
+        providerOwnershipResolver: (String) -> ProviderOwnership?,
+    ): Boolean {
+        if (uri == null) return false
+        return when (uri.scheme?.lowercase()) {
+            "content" -> isSafeContentUri(context, uri, myUidProvider, providerOwnershipResolver)
+            "file" -> {
+                val path = uri.path
+                !path.isNullOrBlank() &&
+                    path.endsWith(AIX_EXTENSION, ignoreCase = true) &&
+                    isSafeFileUri(context, path)
+            }
+            else -> false
+        }
+    }
+
     private fun isSafeContentUri(
         context: Context,
         uri: Uri,

@@ -50,30 +50,32 @@ object EngineConfigMapping {
         // 供應商：解析預設表 → 聊天端點 + 模型（per-provider，見引擎 LlmProviders / 設定頁）。
         // 全 OpenAI 相容（含 Gemini 的 compat 端點）⇒ LlmTranslator 不變，只是換 apiBase/model。
         val preset = LlmProviders.byId(prefs.provider.get())
-        val chatUrl = LlmProviders.chatUrlOf(preset, prefs.apiBase.get())
-        // 語言對（預設日→繁中）。改目標語言就清掉引擎內建的日→繁中 few-shot，免得範例語言跟新目標衝突、把輸出帶偏。
+        val primaryProtocol = prefs.apiProtocol.get().ifBlank { "chat_completions" }
+        val chatUrl = LlmProviders.endpointUrlOf(preset, prefs.apiBase.get(), primaryProtocol)
+        // 語言對（預設日→韓）。舊協定改目標語言時清掉內建 few-shot；Aidoku V2 協定不附 legacy few-shot。
         val target = prefs.targetLangName.get()
-        // LLM 取樣溫度（存字串、parse + clamp 到 0.0–1.0；預設 0.3）。
+        // LLM 取樣溫度（存字串、parse + clamp 到 0.0–2.0；預設 0.3）。
         val temperature = prefs.temperature.get().toDoubleOrNull()
             ?.takeUnless { it.isNaN() }
-            ?.coerceIn(0.0, 1.0) ?: 0.3
+            ?.coerceIn(0.0, 2.0) ?: 0.3
         val fallbackConfig = if (prefs.fallbackEnabled.get()) {
             val fbProviderRaw = prefs.fallbackProvider.get()
             val fbModelRaw = prefs.fallbackModel.get()
-            if (fbProviderRaw.isNotBlank() || fbModelRaw.isNotBlank()) {
-                val fbPreset = LlmProviders.byId(fbProviderRaw.ifBlank { preset.id })
-                val fbChatUrl = LlmProviders.chatUrlOf(fbPreset, prefs.fallbackApiBase.get())
-                FallbackTranslatorConfig(
-                    provider = fbPreset.id,
-                    model = fbModelRaw.ifBlank { fbPreset.defaultModel },
-                    apiBase = fbChatUrl,
-                    temperature = temperature,
-                    thinking = prefs.thinking.get(),
-                    retryCount = prefs.fallbackRetryCount.get().coerceAtLeast(0),
-                )
-            } else {
-                null
+            val fbPreset = LlmProviders.byId(fbProviderRaw.ifBlank { preset.id })
+            val fbProtocol = prefs.fallbackApiProtocol.get().ifBlank { "chat_completions" }
+            val fbRawBase = prefs.fallbackApiBase.get().ifBlank {
+                if (fbPreset.id == preset.id) prefs.apiBase.get() else ""
             }
+            val fbChatUrl = LlmProviders.endpointUrlOf(fbPreset, fbRawBase, fbProtocol)
+            FallbackTranslatorConfig(
+                provider = fbPreset.id,
+                model = fbModelRaw.ifBlank { fbPreset.defaultModel },
+                apiBase = fbChatUrl,
+                temperature = temperature,
+                thinking = prefs.thinking.get(),
+                retryCount = prefs.fallbackRetryCount.get().coerceAtLeast(0),
+                apiProtocol = fbProtocol,
+            )
         } else {
             null
         }
@@ -91,18 +93,22 @@ object EngineConfigMapping {
             fallback = fallbackConfig,
             aidokuProtocol = prefs.aidokuProtocol.get(),
             sendPageImage = prefs.sendPageImage.get(),
-            apiProtocol = prefs.apiProtocol.get().ifBlank { "chat_completions" },
+            apiProtocol = primaryProtocol,
         )
-        if (target != TranslationPreferences.TRAD_CHINESE_LANG) {
+        if (translatorCfg.aidokuProtocol) {
             translatorCfg = translatorCfg.copy(sampleSource = "", sampleTarget = "")
-        }
-        if (translatorCfg.fromLangName == "Japanese" && target == "Korean") {
-            translatorCfg = translatorCfg.copy(
-                sampleSource = "<|1|>今日は寒いです。外出する予定なので、出かける前に上着を忘れずに持っていきます。\n" +
-                    "<|2|>今日は寒いです。外出する予定なので、出かける前に上着を忘れずに持っていってください。",
-                sampleTarget = "<|1|>오늘은 춥습니다. 외출할 예정이니, 나가기 전에 외투를 잊지 말고 챙겨 가겠습니다.\n" +
-                    "<|2|>오늘은 춥습니다. 외출할 예정이니, 나가기 전에 외투를 잊지 말고 챙겨 가세요.",
-            )
+        } else {
+            if (target != TranslationPreferences.TRAD_CHINESE_LANG) {
+                translatorCfg = translatorCfg.copy(sampleSource = "", sampleTarget = "")
+            }
+            if (translatorCfg.fromLangName == "Japanese" && target == "Korean") {
+                translatorCfg = translatorCfg.copy(
+                    sampleSource = "<|1|>今日は寒いです。外出する予定なので、出かける前に上着を忘れずに持っていきます。\n" +
+                        "<|2|>今日は寒いです。外出する予定なので、出かける前に上着を忘れずに持っていってください。",
+                    sampleTarget = "<|1|>오늘은 춥습니다. 외출할 예정이니, 나가기 전에 외투를 잊지 말고 챙겨 가겠습니다.\n" +
+                        "<|2|>오늘은 춥습니다. 외출할 예정이니, 나가기 전에 외투를 잊지 말고 챙겨 가세요.",
+                )
+            }
         }
 
         return EngineConfig(
@@ -205,6 +211,7 @@ object EngineConfigMapping {
         prefs.fallbackProvider.get(),
         prefs.fallbackModel.get(),
         prefs.fallbackApiBase.get(),
+        prefs.fallbackApiProtocol.get(),
         prefs.fallbackRetryCount.get().toString(),
         prefs.targetLangName.get(), // 也決定要不要清掉引擎內建 few-shot
         prefs.sourceLangName.get(),

@@ -65,6 +65,22 @@
         <item quantity="one">Next chapter</item>
         <item quantity="other">Next %d chapters</item>
     </plurals>
+    <plurals name="batch_translate_amount">
+        <item quantity="one">Next chapter</item>
+        <item quantity="other">Next %d chapters</item>
+    </plurals>
+    <plurals name="batch_translate_queued">
+        <item quantity="one">Queued %d chapter for translation</item>
+        <item quantity="other">Queued %d chapters for translation</item>
+    </plurals>
+    <plurals name="batch_translate_queued_with_download">
+        <item quantity="one">Queued %1$d chapter for translation (%2$d downloading first)</item>
+        <item quantity="other">Queued %1$d chapters for translation (%2$d downloading first)</item>
+    </plurals>
+    <plurals name="batch_rerender_queued">
+        <item quantity="one">Queued %d chapter for re-rendering</item>
+        <item quantity="other">Queued %d chapters for re-rendering</item>
+    </plurals>
 
     <plurals name="num_trackers">
         <item quantity="one">%d tracker</item>

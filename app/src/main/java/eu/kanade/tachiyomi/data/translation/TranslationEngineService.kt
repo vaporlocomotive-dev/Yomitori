@@ -18,12 +18,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import li.joye.yakuyomi.engine.AidokuGlossary
 import li.joye.yakuyomi.engine.AidokuReadingDirection
 import li.joye.yakuyomi.engine.EngineRuntimeDiagnosticsApi
 import li.joye.yakuyomi.engine.InternalEngineApi
+import li.joye.yakuyomi.engine.LlmProviders
 import li.joye.yakuyomi.engine.OcrSelectionDiagnostics
 import li.joye.yakuyomi.engine.PageAnalysis
 import li.joye.yakuyomi.engine.PageResult
+import li.joye.yakuyomi.engine.PageStats
 import li.joye.yakuyomi.engine.Pipeline
 import li.joye.yakuyomi.engine.TranslationEngine
 import li.joye.yakuyomi.engine.TranslationPromptOptions
@@ -66,6 +69,10 @@ class TranslationEngineService(private val context: Context) {
 
     private var scopedGlossaryStore: MangaTranslationGlossaryStore? = null
     private val glossaryStore by lazy { scopedGlossaryStore ?: Injekt.get<MangaTranslationGlossaryStore>() }
+    private val aidokuGlossaryStore by lazy {
+        runCatching { Injekt.get<AidokuSeriesGlossaryStore>() }
+            .getOrElse { AidokuSeriesGlossaryStore(context.filesDir) }
+    }
 
     internal constructor(
         context: Context,
@@ -273,20 +280,24 @@ class TranslationEngineService(private val context: Context) {
         methodRaw: String,
         key: MangaGlossaryKey?,
         readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
-    ): PageResult =
-        executePage(src, methodRaw, "translatePage", key) { engine, options ->
+    ): PageResult {
+        val useAidokuGlossary = translationPreferences.aidokuProtocol.get()
+        return executePage(src, methodRaw, "translatePage", key) { engine, options ->
             if (!options.isEmpty() && engine.translationContext(options) == null) {
                 PageRequest.unavailable()
             } else {
                 PageRequest.Run(null, false, options, engine) {
                     if (engine is Pipeline) {
-                        engine.translatePageWithReadingDirection(src, options, readingDirection)
+                        withAidokuGlossary(engine, key, useAidokuGlossary) { glossary ->
+                            engine.translatePageWithReadingDirection(src, options, readingDirection, glossary)
+                        }
                     } else {
                         engine.translatePage(src, options)
                     }
                 }
             }
         }.result
+    }
 
     /**
      * Resume pending OCR against the preserved original. The original and borrowed analysis mask
@@ -302,12 +313,15 @@ class TranslationEngineService(private val context: Context) {
         methodRaw: String,
         key: MangaGlossaryKey?,
         readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
-    ): PageResult =
-        executePage(src, methodRaw, "resumePage", key) { engine, options ->
+    ): PageResult {
+        val useAidokuGlossary = translationPreferences.aidokuProtocol.get()
+        return executePage(src, methodRaw, "resumePage", key) { engine, options ->
             if (options.isEmpty()) {
                 PageRequest.Run(null, false, options, engine) {
                     if (engine is Pipeline) {
-                        engine.resumePageWithReadingDirection(src, analysis, options, readingDirection)
+                        withAidokuGlossary(engine, key, useAidokuGlossary) { glossary ->
+                            engine.resumePageWithReadingDirection(src, analysis, options, readingDirection, glossary)
+                        }
                     } else {
                         engine.resumePage(src, analysis)
                     }
@@ -316,6 +330,7 @@ class TranslationEngineService(private val context: Context) {
                 PageRequest.unavailable()
             }
         }.result
+    }
 
     /**
      * Select resume or fresh inference using the actual engine registered for this operation.
@@ -367,8 +382,13 @@ class TranslationEngineService(private val context: Context) {
                 false,
             )
         }
+        val useAidokuGlossary = translationPreferences.aidokuProtocol.get()
         return executePage(src, methodRaw, "translateStoredPage", key, chapterSetup) { engine, options ->
-            val context = engine.translationContext(options)
+            val context = if (engine is Pipeline) {
+                engine.contextForOptions(options, readingDirection)
+            } else {
+                engine.translationContext(options)
+            }
             if (context == null) {
                 if (options.isEmpty()) {
                     PageRequest.Rejected(
@@ -383,10 +403,18 @@ class TranslationEngineService(private val context: Context) {
                 PageRequest.Run(payload, restarted, options, engine) {
                     diagnosticCapture?.observeStoredPageInput(src, savedAnalysis != null && !restarted)
                     if (engine is Pipeline) {
-                        if (savedAnalysis != null && !restarted) {
-                            engine.resumePageWithReadingDirection(src, savedAnalysis, options, readingDirection)
-                        } else {
-                            engine.translatePageWithReadingDirection(src, options, readingDirection)
+                        withAidokuGlossary(engine, key, useAidokuGlossary) { glossary ->
+                            if (savedAnalysis != null && !restarted) {
+                                engine.resumePageWithReadingDirection(
+                                    src,
+                                    savedAnalysis,
+                                    options,
+                                    readingDirection,
+                                    glossary,
+                                )
+                            } else {
+                                engine.translatePageWithReadingDirection(src, options, readingDirection, glossary)
+                            }
                         }
                     } else if (savedAnalysis != null && !restarted) {
                         engine.resumePage(src, savedAnalysis, options)
@@ -396,6 +424,41 @@ class TranslationEngineService(private val context: Context) {
                 }
             }
         }
+    }
+
+    private suspend fun withAidokuGlossary(
+        engine: Pipeline,
+        key: MangaGlossaryKey?,
+        useAidokuGlossary: Boolean,
+        run: suspend (AidokuGlossary?) -> PageResult,
+    ): PageResult {
+        val glossary = if (useAidokuGlossary && key != null) {
+            aidokuGlossaryStore.get(key)
+        } else {
+            null
+        }
+        val pagesBefore = glossary?.currentPages() ?: 0
+        val result = run(glossary)
+        val shouldPersist = glossary != null &&
+            key != null &&
+            !glossary.isEmpty() &&
+            (
+                result is PageResult.Translated ||
+                    result is PageResult.Partial ||
+                    (result is PageResult.Skipped && glossary.currentPages() > pagesBefore)
+                )
+        if (shouldPersist) {
+            try {
+                aidokuGlossaryStore.save(key, glossary)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Error) {
+                throw error
+            } catch (e: Exception) {
+                logcat(LogPriority.WARN, e) { "Failed to persist Aidoku series glossary" }
+            }
+        }
+        return result
     }
 
     private sealed interface PageRequest {
@@ -543,8 +606,28 @@ class TranslationEngineService(private val context: Context) {
         }
         return StoredPageResult(result, request.contextPayload, request.restarted).also { outcome ->
             if (request.contextPayload != null) diagnosticCapture?.observeStoredResult(outcome)
+            traceStoredPageResult(result)
         }
     }
+
+    // 翻譯路徑的逐頁階段統計：夜讀路徑早已落盤逐頁 stats，stored 路徑此前只有 enter/concurrent 行，
+    // trace 檔裡看不見 OCR/LLM/inpaint 各自耗時與成敗原因。off 時 TraceLog 零開銷。
+    private fun traceStoredPageResult(result: PageResult) {
+        when (result) {
+            is PageResult.Translated -> TraceLog.log("svc", "page.stats done ${statsLine(result.stats)}")
+            is PageResult.Partial -> TraceLog.log("svc", "page.stats partial ${statsLine(result.stats)}")
+            is PageResult.Skipped ->
+                TraceLog.log("svc", "page.stats skipped reason=${result.reason} ${statsLine(result.stats)}")
+
+            is PageResult.Failed -> TraceLog.log("svc", "page.stats failed ${result.reason}")
+        }
+    }
+
+    private fun statsLine(stats: PageStats) =
+        "lines=${stats.lines} regions=${stats.regions} kept=${stats.kept} " +
+            "detect=${stats.detectMs}ms ocr=${stats.ocrMs}ms translate=${stats.translateMs}ms " +
+            "inpaint=${stats.inpaintMs}ms render=${stats.renderMs}ms wall=${stats.wallMs}ms " +
+            "tok=${stats.promptTokens}/${stats.completionTokens}"
 
     /**
      * Preload without translating a page. Ordinary failures are best-effort; cancellation and Error propagate.
@@ -712,11 +795,8 @@ class TranslationEngineService(private val context: Context) {
      * 日後在 buildEngineConfig 加讀任何 pref，**同時**在 [EngineConfigMapping.signatureFields] 加一行
      * （EngineConfigMappingTest 會擋）。
      */
-    private fun fallbackApiKeyFor(preferences: TranslationPreferences): String? {
-        if (!preferences.fallbackEnabled.get()) return null
-        val fbProvider = preferences.fallbackProvider.get().ifBlank { preferences.provider.get() }
-        return preferences.apiKeyFor(fbProvider).get()
-    }
+    private fun fallbackApiKeyFor(preferences: TranslationPreferences): String? =
+        resolveFallbackApiKey(preferences)
 
     private fun configSignature(methodRaw: String, preferences: TranslationPreferences): String =
         // NUL 分隔避免相鄰欄位串接後碰撞
@@ -850,5 +930,23 @@ class TranslationEngineService(private val context: Context) {
      */
     fun shutdownBlocking() {
         onMemoryPressure()
+    }
+
+    companion object {
+        internal fun resolveFallbackApiKey(preferences: TranslationPreferences): String? {
+            if (!preferences.fallbackEnabled.get()) return null
+            val primaryProvider = preferences.provider.get()
+            val fbProvider = preferences.fallbackProvider.get().ifBlank { primaryProvider }
+            val dedicated = preferences.fallbackApiKeyFor(fbProvider).get()
+            if (dedicated.isNotBlank()) return dedicated
+            if (fbProvider != primaryProvider) return ""
+            val fbPreset = LlmProviders.byId(fbProvider)
+            if (fbPreset.baseEditable) {
+                val fbBase = preferences.fallbackApiBase.get().trim()
+                val primaryBase = preferences.apiBase.get().trim()
+                if (fbBase.isNotEmpty() && fbBase != primaryBase) return ""
+            }
+            return preferences.apiKeyFor(fbProvider).get()
+        }
     }
 }

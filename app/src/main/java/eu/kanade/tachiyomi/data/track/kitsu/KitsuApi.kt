@@ -24,6 +24,7 @@ import kotlinx.serialization.json.putJsonObject
 import okhttp3.FormBody
 import okhttp3.Headers.Companion.headersOf
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -175,10 +176,7 @@ class KitsuApi(private val client: OkHttpClient, interceptor: KitsuInterceptor) 
 
     suspend fun findLibManga(track: Track, userId: String): Track? {
         return withIOContext {
-            val url = "${BASE_URL}library-entries".toUri().buildUpon()
-                .encodedQuery("filter[manga_id]=${track.remote_id}&filter[user_id]=$userId")
-                .appendQueryParameter("include", "manga")
-                .build()
+            val url = buildFindLibMangaUrl(track.remote_id, userId)
             with(json) {
                 authClient.newCall(GET(url.toString()))
                     .awaitSuccess()
@@ -263,6 +261,19 @@ class KitsuApi(private val client: OkHttpClient, interceptor: KitsuInterceptor) 
 
         private const val VND_API_JSON = "application/vnd.api+json"
         private val VND_JSON_MEDIA_TYPE = VND_API_JSON.toMediaType()
+
+        internal fun buildFindLibMangaUrl(remoteId: Long, userId: String): HttpUrl {
+            val trimmedUserId = userId.trim()
+            if (trimmedUserId.isEmpty() || trimmedUserId.any(Char::isISOControl)) {
+                throw IOException("Invalid Kitsu user ID")
+            }
+            return "${BASE_URL}library-entries".toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("filter[manga_id]", remoteId.toString())
+                .addQueryParameter("filter[user_id]", trimmedUserId)
+                .addQueryParameter("include", "manga")
+                .build()
+        }
 
         internal fun isAllowedAlgoliaUrl(url: HttpUrl): Boolean {
             if (!url.isHttps) return false

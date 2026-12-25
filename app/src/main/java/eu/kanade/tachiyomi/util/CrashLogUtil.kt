@@ -4,9 +4,6 @@ import android.content.Context
 import android.os.Build
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.tachiyomi.BuildConfig
-import eu.kanade.tachiyomi.crash.TraceLog
-import eu.kanade.tachiyomi.extension.ExtensionManager
-import eu.kanade.tachiyomi.network.NetworkPreferences
 import eu.kanade.tachiyomi.util.storage.getUriCompat
 import eu.kanade.tachiyomi.util.system.WebViewUtil
 import eu.kanade.tachiyomi.util.system.createFileInCacheDir
@@ -19,49 +16,18 @@ import tachiyomi.core.common.util.lang.withNonCancellableContext
 import tachiyomi.core.common.util.lang.withUIContext
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
-import java.io.FileOutputStream
 import kotlin.time.Clock
 
 class CrashLogUtil(
     private val context: Context,
-    private val extensionManager: ExtensionManager = Injekt.get(),
     private val preferences: BasePreferences = Injekt.get(),
-    private val networkPreferences: NetworkPreferences = Injekt.get(),
 ) {
 
     suspend fun dumpLogs(exception: Throwable? = null) = withNonCancellableContext {
         try {
             val file = context.createFileInCacheDir("mihon_crash_logs.txt")
 
-            file.appendText(getDebugInfo() + "\n\n")
-            getExtensionsInfo()?.let { file.appendText("$it\n\n") }
-            exception?.let { file.appendText("${TraceLog.redactSecrets(it.stackTraceToString())}\n\n") }
-
-            val logPriority = if (networkPreferences.verboseLogging.get()) "V" else "E"
-            val process = ProcessBuilder(
-                "logcat",
-                "-d",
-                "-v",
-                "year",
-                "-v",
-                "zone",
-                "*:$logPriority",
-            )
-                .redirectErrorStream(true)
-                .start()
-            try {
-                process.inputStream.bufferedReader().use { reader ->
-                    FileOutputStream(file, true).bufferedWriter().use { writer ->
-                        reader.forEachLine { line ->
-                            writer.write(TraceLog.redactSecrets(line))
-                            writer.write("\n")
-                        }
-                    }
-                }
-                process.waitFor()
-            } finally {
-                process.destroy()
-            }
+            file.writeText(safeCrashSummary(BuildConfig.VERSION_NAME, Build.VERSION.SDK_INT, exception != null))
 
             val uri = file.getUriCompat(context)
             context.startActivity(uri.toShareIntent(context, "text/plain"))
@@ -86,30 +52,8 @@ class CrashLogUtil(
             Current time: ${now.toLocalDateTime(tz)}${tz.offsetAt(now)}
         """.trimIndent()
     }
-
-    private fun getExtensionsInfo(): String? {
-        val availableExtensions = extensionManager.availableExtensionsFlow.value.associateBy { it.pkgName }
-
-        val extensionInfoList = extensionManager.installedExtensionsFlow.value
-            .sortedBy { it.name }
-            .mapNotNull {
-                val availableExtension = availableExtensions[it.pkgName]
-                val hasUpdate = (availableExtension?.versionCode ?: 0) > it.versionCode
-
-                if (!hasUpdate && !it.isObsolete) return@mapNotNull null
-
-                """
-                    - ${it.name}
-                      Installed: ${it.versionName} / Available: ${availableExtension?.versionName ?: "?"}
-                      Orphaned: ${it.isObsolete}
-                """.trimIndent()
-            }
-
-        return if (extensionInfoList.isNotEmpty()) {
-            (listOf("Problematic extensions:") + extensionInfoList)
-                .joinToString("\n")
-        } else {
-            null
-        }
-    }
 }
+
+internal fun safeCrashSummary(version: String, sdk: Int, hadException: Boolean): String =
+    "App version: $version\nAndroid SDK: $sdk\nException reported: $hadException\n" +
+        "Raw logs, exception messages, and diagnostic attachments are excluded.\n"

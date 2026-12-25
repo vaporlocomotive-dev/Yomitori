@@ -145,6 +145,13 @@ class PartialPageStoreTest {
     }
 
     @Test
+    fun `overlay retains unrelated manifest pages while excluding pending journal page`() {
+        val pending = Fixture(PAGE).apply { commit("partial") }
+        val unrelated = (0 until 2_000).mapTo(linkedSetOf()) { "legacy-$it.png" }
+        pending.store.applyDoneOverlay(unrelated + PAGE) shouldBe unrelated
+    }
+
+    @Test
     fun samePixelsAndProgressWithNewContextStillCommitNewRevision() {
         val fixture = Fixture()
         fun payload(style: String) = StoredTranslationContext.encode(

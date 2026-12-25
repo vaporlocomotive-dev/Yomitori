@@ -23,6 +23,12 @@ private val BLOCKED_INTERNAL_SHARE_DIRS = setOf(
     "databases",
     "shared_prefs",
     "no_backup",
+    "aix_sources",
+    "code_cache",
+)
+private val BLOCKED_CACHE_SHARE_DIRS = setOf(
+    "network_cache",
+    "aix_inline",
 )
 
 internal fun isAllowedShareStreamUri(context: Context, uri: Uri): Boolean {
@@ -55,6 +61,11 @@ internal fun isAllowedShareStreamUri(context: Context, uri: Uri): Boolean {
             if (segments.size < 2) return false
             val subDir = segments[1].lowercase(Locale.ROOT)
             if (subDir in BLOCKED_INTERNAL_SHARE_DIRS) return false
+        } else if (segments.first().equals("cache_files", ignoreCase = true)) {
+            if (segments.size >= 2) {
+                val subDir = segments[1].lowercase(Locale.ROOT)
+                if (subDir in BLOCKED_CACHE_SHARE_DIRS) return false
+            }
         }
     }
 

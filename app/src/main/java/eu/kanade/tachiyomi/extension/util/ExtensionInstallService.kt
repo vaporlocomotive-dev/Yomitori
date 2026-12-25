@@ -63,7 +63,8 @@ class ExtensionInstallService : Service() {
         val uri = intent?.data
         val id = intent?.getLongExtra(EXTRA_DOWNLOAD_ID, -1)?.takeIf { it != -1L }
         val installerUsed = intent?.getSerializableExtraCompat<BasePreferences.ExtensionInstaller>(EXTRA_INSTALLER)
-        if (uri == null || id == null || installerUsed == null) {
+        val expectedPkgName = intent?.getStringExtra(EXTRA_EXPECTED_PKG_NAME)?.takeIf { it.isNotBlank() }
+        if (uri == null || id == null || installerUsed == null || expectedPkgName == null) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -79,7 +80,7 @@ class ExtensionInstallService : Service() {
                 }
             }
         }
-        installer!!.addToQueue(id, uri)
+        installer!!.addToQueue(id, uri, expectedPkgName)
         return START_NOT_STICKY
     }
 
@@ -92,17 +93,20 @@ class ExtensionInstallService : Service() {
 
     companion object {
         private const val EXTRA_INSTALLER = "EXTRA_INSTALLER"
+        private const val EXTRA_EXPECTED_PKG_NAME = "EXTRA_EXPECTED_PKG_NAME"
 
         fun getIntent(
             context: Context,
             downloadId: Long,
             uri: Uri,
             installer: BasePreferences.ExtensionInstaller,
+            expectedPkgName: String,
         ): Intent {
             return Intent(context, ExtensionInstallService::class.java)
                 .setDataAndType(uri, ExtensionInstaller.APK_MIME)
                 .putExtra(EXTRA_DOWNLOAD_ID, downloadId)
                 .putExtra(EXTRA_INSTALLER, installer)
+                .putExtra(EXTRA_EXPECTED_PKG_NAME, expectedPkgName)
         }
     }
 }

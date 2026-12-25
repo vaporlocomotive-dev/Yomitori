@@ -145,6 +145,10 @@
     <string name="action_mark_as_unread">Mark as unread</string>
     <string name="action_mark_previous_as_read">Mark previous as read</string>
     <string name="action_translate">Translate</string>
+    <string name="manga_batch_translate">Batch translate</string>
+    <string name="batch_translate_all">All chapters</string>
+    <string name="batch_translate_none_eligible">No chapters available to translate</string>
+    <string name="batch_translate_all_already_translated">Selected chapters are already translated</string>
     <string name="action_download">Download</string>
     <string name="action_bookmark">Bookmark chapter</string>
     <string name="action_remove_bookmark">Unbookmark chapter</string>
@@ -869,6 +873,8 @@
     <string name="save_chapter_as_cbz">Save as CBZ archive</string>
     <string name="split_tall_images">Split tall images</string>
     <string name="split_tall_images_summary">Improves reader performance</string>
+    <string name="pref_add_to_library_on_download">Add to library on download</string>
+    <string name="pref_add_to_library_on_download_summary">Automatically add a series to the library when a chapter is downloaded</string>
     <string name="pref_download_concurrent_sources">Concurrent source downloads</string>
     <string name="pref_download_concurrent_pages">Concurrent page downloads</string>
     <string name="pref_download_concurrent_pages_summary">Pages downloaded simultaneously per source</string>
@@ -1025,6 +1031,7 @@
     <string name="login">Login</string>
     <string name="logging_in">Logging in…</string>
     <string name="login_success">Logged in</string>
+    <string name="anilist_login_unavailable">New AniList sign-ins are temporarily unavailable to protect your account. Existing sign-ins remain active.</string>
     <string name="logout_title">Log out from %1$s?</string>
     <string name="logout">Log out</string>
     <string name="logout_success">You are now logged out</string>
@@ -1547,7 +1554,7 @@
     <string name="pref_translation_tate_chu_yoko">Tate-chu-yoko (horizontal-in-vertical)</string>
     <string name="pref_translation_tate_chu_yoko_summary">In vertical text, lays short ASCII runs (2–4 digits or letters, or \"!?\") flat in one cell, so ages like \"20\" or \"!?\" aren\'t stacked and read sideways. Only affects ASCII inside vertical text; CJK is unchanged.</string>
     <string name="pref_translation_temperature">LLM temperature</string>
-    <string name="pref_translation_temperature_desc">LLM sampling temperature; 0.0–1.0. Lower (toward 0) is more consistent and literal; higher (toward 1) is more flexible but can drift from the original. Most people don\'t need to change it</string>
+    <string name="pref_translation_temperature_desc">LLM sampling temperature; 0.0–2.0. Lower (toward 0) is more consistent and literal; higher values are more flexible but can drift from the original. Most people don\'t need to change it</string>
     <string name="pref_translation_thinking">Thinking mode</string>
     <string name="pref_translation_thinking_summary">Let the model think before it answers. Off by default: most newer models think by default, but line-by-line manga translation gains very little from it while getting noticeably slower and using several times the tokens (so it costs more). Only turn it on if translation quality is clearly falling short. Not every provider can turn it off completely (OpenAI\'s o-series can only be dialed to its lowest setting; Gemini 3 and Groq\'s GPT-OSS can only be reduced).</string>
     <string name="pref_translation_diagnostic_log">Diagnostic log</string>
@@ -1910,4 +1917,27 @@
     <string name="aix_setting_account">Account</string>
     <string name="aix_setting_external_login_unsupported_host">External account login is not supported in-app (%1$s)</string>
     <string name="aix_setting_external_login_unsupported">External account login is not supported in-app</string>
+    <!-- Aidoku V2 translation protocol, retry, opt-in vision, and fallback model -->
+    <string name="pref_translation_aidoku_protocol">Aidoku V2 translation protocol</string>
+    <string name="pref_translation_aidoku_protocol_summary">Uses Aidoku V2 structured JSON schema translation, role classification, series glossary voting, and S8–S10 layout. Turn off only for legacy marker-based servers.</string>
+    <string name="pref_translation_api_protocol">API protocol</string>
+    <string name="pref_translation_api_protocol_chat">Chat Completions (/chat/completions)</string>
+    <string name="pref_translation_api_protocol_responses">Responses (/responses)</string>
+    <string name="pref_translation_retry_count">Retries per page</string>
+    <string name="pref_translation_retry_count_desc">Automatic retry count for failed requests before falling back or failing (0–10).</string>
+    <string name="pref_translation_send_page_image">Send page image for OCR correction</string>
+    <string name="pref_translation_send_page_image_summary">Off by default (text-only). Turning this on uploads a resized JPEG of each page to your configured LLM server so vision-capable models can verify OCR and roles.</string>
+    <string name="pref_translation_fallback_enabled">Enable fallback model</string>
+    <string name="pref_translation_fallback_enabled_summary">Retry with a secondary provider or model if the primary request fails or returns an unusable reply.</string>
+    <string name="pref_translation_fallback_provider">Fallback provider</string>
+    <string name="pref_translation_fallback_provider_summary">Current: %1$s</string>
+    <string name="pref_translation_fallback_api_base">Fallback API base</string>
+    <string name="pref_translation_fallback_api_base_summary">Base URL for the fallback server (e.g. https://example.com/v1).</string>
+    <string name="pref_translation_fallback_api_protocol">Fallback API protocol</string>
+    <string name="pref_translation_fallback_api_key">Fallback API key</string>
+    <string name="pref_translation_fallback_api_key_summary">API key for %1$s (encrypted on-device; falls back to primary key when endpoint and provider match).</string>
+    <string name="pref_translation_fallback_model">Fallback model</string>
+    <string name="pref_translation_fallback_model_default_summary">Default: %1$s</string>
+    <string name="pref_translation_fallback_retry_count">Fallback retries</string>
+    <string name="pref_translation_fallback_retry_count_desc">Automatic retry count for the fallback model (0–10).</string>
 </resources>

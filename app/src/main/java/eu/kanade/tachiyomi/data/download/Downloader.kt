@@ -57,6 +57,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import mihon.core.archive.ZipWriter
@@ -115,6 +117,8 @@ class Downloader internal constructor(
     private val availableStorageSpace: (UniFile) -> Long = DiskUtil::getAvailableStorageSpace,
     private val formatFailure: (DownloadFailure) -> String = { formatDownloadFailure(context, it) },
     private val stopDownloadJob: () -> Unit = { DownloadJob.stop(context) },
+    private val onChapterDownloadedAddToLibrary: suspend (Long) -> Unit =
+        DownloadLibraryAdder.fromInjekt(downloadPreferences, getCategories)::onChapterDownloaded,
 ) {
 
     private val chapterContent = DownloadedChapterContent(context)
@@ -479,9 +483,7 @@ class Downloader internal constructor(
         isPaused = false
         userPaused = false
 
-        val removedIds = _queueState.value.map { it.chapter.id }
         internalClearQueue()
-        PendingTranslationDispatch.clearStoppedForDownloadCancellation(removedIds)
         notifier.dismissProgress()
     }
 
@@ -763,6 +765,7 @@ class Downloader internal constructor(
                 download.status = Download.State.DOWNLOADING
             }
 
+            val chapterBudget = ChapterDownloadBudget()
             // Start downloading images, consider we can have downloaded images already
             pageList.asFlow().flatMapMerge(concurrency = downloadPreferences.parallelPageLimit.get()) { page ->
                 flow {
@@ -778,7 +781,11 @@ class Downloader internal constructor(
                         }
                     }
 
-                    withIOContext { getOrDownloadImage(page, download, tmpDir) }
+                    withIOContext {
+                        pageWorkPermits.withPermit {
+                            getOrDownloadImage(page, download, tmpDir, chapterBudget)
+                        }
+                    }
                     emit(page)
                 }
                     .flowOn(Dispatchers.IO)
@@ -871,6 +878,14 @@ class Downloader internal constructor(
 
                 download.status = Download.State.DOWNLOADED
                 try {
+                    onChapterDownloadedAddToLibrary(download.manga.id)
+                } catch (error: Throwable) {
+                    if (error is CancellationException || error is Error) throw error
+                    logcat(LogPriority.ERROR, error) {
+                        "Auto-add to library failed for manga ${download.manga.id}"
+                    }
+                }
+                try {
                     if (publishedChapter.isDirectory) DiskUtil.createNoMediaFile(publishedChapter, context)
 
                     val translationOutcome = translationManager.onDownloadedForTranslationOutcome(
@@ -917,7 +932,12 @@ class Downloader internal constructor(
      * @param download the download of the page.
      * @param tmpDir the temporary directory of the download.
      */
-    private suspend fun getOrDownloadImage(page: Page, download: Download, tmpDir: UniFile) {
+    private suspend fun getOrDownloadImage(
+        page: Page,
+        download: Download,
+        tmpDir: UniFile,
+        chapterBudget: ChapterDownloadBudget = ChapterDownloadBudget(),
+    ) {
         // If the image URL is empty, do nothing
         if (page.imageUrl.isNullOrEmpty()) {
             return
@@ -954,13 +974,27 @@ class Downloader internal constructor(
                         tmpDir,
                         filename,
                         rejectedImages = staged.versions(),
+                        chapterBudget = chapterBudget,
                     )
                     original != null -> original
                     chapterCache.isImageInCache(
                         page.imageUrl!!,
                     ) -> copyImageFromCache(chapterCache.getImageFile(page.imageUrl!!), tmpDir, filename)
-                        ?: downloadImage(page, download.source, tmpDir, filename, forceFullResponse = true)
-                    else -> downloadImage(page, download.source, tmpDir, filename)
+                        ?: downloadImage(
+                            page,
+                            download.source,
+                            tmpDir,
+                            filename,
+                            forceFullResponse = true,
+                            chapterBudget = chapterBudget,
+                        )
+                    else -> downloadImage(
+                        page,
+                        download.source,
+                        tmpDir,
+                        filename,
+                        chapterBudget = chapterBudget,
+                    )
                 }
                 currentCoroutineContext().ensureActive()
                 splitTallImageIfNeeded(tmpDir, filename, file, staged.receipt.takeIf { original != null })
@@ -997,6 +1031,7 @@ class Downloader internal constructor(
         filename: String,
         rejectedImages: Map<String, StagedVersion> = emptyMap(),
         forceFullResponse: Boolean = false,
+        chapterBudget: ChapterDownloadBudget = ChapterDownloadBudget(),
     ): UniFile {
         val replacesStagedImages = rejectedImages.isNotEmpty()
         var requireFullResponse = forceFullResponse || replacesStagedImages ||
@@ -1011,7 +1046,13 @@ class Downloader internal constructor(
             try {
                 val offset = if (requireFullResponse) 0L else file.length()
                 source.getImage(page, offset).use {
-                    val transfer = saveDownloadImageResponse(context, it, file, offset)
+                    val transfer = saveDownloadImageResponse(
+                        context,
+                        it,
+                        file,
+                        offset,
+                        chapterBudget = chapterBudget,
+                    )
                     requireFullResponse = replacesStagedImages || transfer.needsFullResponse
                     if (!transfer.complete) throw IOException("Image response did not reach a known representation end")
                     currentCoroutineContext().ensureActive()
@@ -1021,6 +1062,10 @@ class Downloader internal constructor(
                     currentCoroutineContext().ensureActive()
                     renameDownloadedImage(tmpDir, file, "$filename.$extension")
                 }
+            } catch (e: InvalidDownloadResponse) {
+                // Reclaim staging bytes immediately when a response violates size or protocol bounds.
+                file.delete()
+                throw e
             } catch (e: HttpException) {
                 if (e.code == 416) {
                     requireFullResponse = true
@@ -1566,7 +1611,6 @@ class Downloader internal constructor(
         store.removeChapterIds(chapterIds)
         _queueState.value = current.filterNot { it.chapter.id in chapterIds }
         resetRemovedDownloadStatuses(removed)
-        PendingTranslationDispatch.clearStoppedForDownloadCancellation(chapterIds)
     }
 
     @Synchronized
@@ -1578,7 +1622,6 @@ class Downloader internal constructor(
         store.removeMangaId(manga.id)
         _queueState.value = current.filterNot { it.manga.id == manga.id }
         resetRemovedDownloadStatuses(removed)
-        PendingTranslationDispatch.clearStoppedForDownloadCancellation(removed.map { it.chapter.id })
     }
 
     @Synchronized
@@ -1759,6 +1802,7 @@ class Downloader internal constructor(
     }
 
     companion object {
+        private val pageWorkPermits = Semaphore(2)
         const val TMP_DIR_SUFFIX = "_tmp"
         const val WARNING_NOTIF_TIMEOUT_MS = 30_000L
         const val CHAPTERS_PER_SOURCE_QUEUE_WARNING_THRESHOLD = 15

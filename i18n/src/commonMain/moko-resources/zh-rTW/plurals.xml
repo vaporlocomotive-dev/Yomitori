@@ -42,6 +42,18 @@
     <plurals name="download_amount">
         <item quantity="other">後續 %d 章</item>
     </plurals>
+    <plurals name="batch_translate_amount">
+        <item quantity="other">下 %d 話</item>
+    </plurals>
+    <plurals name="batch_translate_queued">
+        <item quantity="other">已將 %d 話加入翻譯佇列</item>
+    </plurals>
+    <plurals name="batch_translate_queued_with_download">
+        <item quantity="other">已排入 %1$d 話翻譯（其中 %2$d 話將先下載）</item>
+    </plurals>
+    <plurals name="batch_rerender_queued">
+        <item quantity="other">已將 %d 話加入重新渲染佇列</item>
+    </plurals>
     <plurals name="missing_chapters">
         <item quantity="other">缺漏 %1$s 章</item>
     </plurals>

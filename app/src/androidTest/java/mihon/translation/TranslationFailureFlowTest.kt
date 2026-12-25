@@ -304,7 +304,7 @@ class TranslationFailureFlowTest {
                 }
             }
             f.install(engine)
-            val missingModel = File(f.context.filesDir, "models/aot.bin")
+            val missingModel = File(f.context.filesDir, "models/aot_1024.ncnn.bin")
             val modelBytes = missingModel.readBytes()
             check(missingModel.delete())
             assertFalse(TranslationEngineConfig.modelsResolvable(f.context))
@@ -745,7 +745,13 @@ internal class TranslationFailureFixture(val target: Context) {
         settings.set(preferences.model, "neutral-failure-fixture")
         oldPools = manager.isTranslatePaused.value to manager.isNightPaused.value
         val models = File(files, "models").apply { check(mkdir()) }
-        for (name in listOf("dbnet_detect.ncnn", "ocr_48px_ctc.ncnn", "aot")) {
+        for (name in listOf(
+            "koharu_rfdetr_648.ncnn",
+            "manga_det_v03.ncnn",
+            "manga_rec_v03.ncnn",
+            "mask_unet_s6.ncnn",
+            "aot_1024.ncnn",
+        )) {
             File(models, "$name.param").writeBytes(byteArrayOf(0))
             File(models, "$name.bin").writeBytes(byteArrayOf(0))
         }

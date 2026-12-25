@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.data.translation
 
 import eu.kanade.tachiyomi.data.translation.TranslationManager.Entry
+import eu.kanade.tachiyomi.data.translation.model.QueuePoolKey
 import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem.Status
 import io.kotest.matchers.shouldBe
@@ -141,6 +142,58 @@ class TranslationEnqueueRetryTest {
         queued.done shouldBe 1
         queued.total shouldBe 4
         queued.paused shouldBe false
+    }
+
+    @Test
+    fun `retry counts only failed rows whose pool is enabled and clears their pause state`() {
+        val failedTranslate =
+            Entry(manga, chapter(1), Status.ERROR, method = "boxfill", paused = true).apply {
+                failureCode = TranslationFailureCode.STORAGE
+            }
+        val failedNight = Entry(manga, chapter(2), Status.ERROR, nightRender = true, paused = true)
+        val alreadyQueued = Entry(manga, chapter(3), Status.QUEUE)
+        val unrelated = Entry(manga, chapter(4), Status.ERROR)
+        val entries = mutableListOf(failedTranslate, failedNight, alreadyQueued, unrelated)
+        val paused = mutableSetOf(failedTranslate.poolKey, failedNight.poolKey)
+        val resumed = mutableSetOf<QueuePoolKey>()
+
+        val (kinds, retried) = TranslationManager.retryFailedEntries(
+            entries = entries,
+            chapterIds = setOf(1L, 2L, 3L),
+            kind = null,
+            canRetryTranslate = true,
+            canRetryNight = false,
+            pausedMangaKeys = paused,
+            resumedMangaKeysBeforeRestore = resumed,
+            restored = false,
+        )
+
+        retried shouldBe 1
+        kinds shouldBe setOf(false)
+        failedTranslate.status shouldBe Status.QUEUE
+        failedTranslate.paused shouldBe false
+        failedTranslate.failureCode shouldBe null
+        (failedTranslate.poolKey in paused) shouldBe false
+        (failedTranslate.poolKey in resumed) shouldBe true
+        failedNight.status shouldBe Status.ERROR
+        failedNight.paused shouldBe true
+        alreadyQueued.status shouldBe Status.QUEUE
+        unrelated.status shouldBe Status.ERROR
+
+        val (againKinds, againCount) = TranslationManager.retryFailedEntries(
+            entries = entries,
+            chapterIds = setOf(1L, 2L),
+            kind = null,
+            canRetryTranslate = true,
+            canRetryNight = true,
+            pausedMangaKeys = paused,
+            resumedMangaKeysBeforeRestore = resumed,
+            restored = true,
+        )
+        againCount shouldBe 1
+        againKinds shouldBe setOf(true)
+        failedNight.status shouldBe Status.QUEUE
+        failedNight.paused shouldBe false
     }
 
     @Test

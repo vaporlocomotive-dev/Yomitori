@@ -171,16 +171,22 @@ class RestorePrivateSettingsTest {
         appStore.getInt("doh_provider").get() shouldBe 1
         appStore.getBoolean("translation_privacy_ack").isSet() shouldBe false
 
-        // Without endpoint change, DEVICE_SECURITY_AND_DIAGNOSTIC_KEYS still blocks translation_privacy_ack by default.
+        // Without endpoint change, DEVICE_SECURITY_AND_DIAGNOSTIC_KEYS still blocks privacy ack and auto OCR toggles.
         appStore.getBoolean("translation_privacy_ack").set(false)
+        appStore.getBoolean("translation_enabled").set(false)
+        appStore.getBoolean("translation_live").set(false)
         restorer.restoreApp(
             preferences = listOf(
                 BackupPreference("translation_privacy_ack", BooleanPreferenceValue(true)),
+                BackupPreference("translation_enabled", BooleanPreferenceValue(true)),
+                BackupPreference("translation_live", BooleanPreferenceValue(true)),
             ),
             backupCategories = null,
             includePrivatePreferences = false,
         )
         appStore.getBoolean("translation_privacy_ack").get() shouldBe false
+        appStore.getBoolean("translation_enabled").get() shouldBe false
+        appStore.getBoolean("translation_live").get() shouldBe false
 
         // Even with includePrivatePreferences = true, changing endpoint clears & drops translation_privacy_ack.
         appStore.getBoolean("translation_privacy_ack").set(true)

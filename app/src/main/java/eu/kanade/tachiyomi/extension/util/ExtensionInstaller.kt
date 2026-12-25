@@ -120,13 +120,14 @@ internal class ExtensionInstaller(
                         apkFile = targetFile,
                         expectedPkgName = extension.pkgName,
                         expectedSignatureHash = expectedSignatureHash,
+                        expectedVersionCode = (extension as? Extension.Available)?.versionCode,
                     )
                 ) {
                     throw IOException("Downloaded extension APK failed verification")
                 }
 
                 step.value = InstallStep.Installing
-                handedOff = installApk(downloadId, targetFile, isUpdateForPrivatelyInstalled)
+                handedOff = installApk(downloadId, targetFile, extension.pkgName, isUpdateForPrivatelyInstalled)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -163,6 +164,7 @@ internal class ExtensionInstaller(
     private fun installApk(
         downloadId: Long,
         tempFile: File,
+        expectedPkgName: String,
         isUpdateForPrivatelyInstalled: Boolean = false,
     ): Boolean {
         if (isUpdateForPrivatelyInstalled) {
@@ -192,6 +194,7 @@ internal class ExtensionInstaller(
                     downloadId,
                     tempFile.getUriCompat(context),
                     installer,
+                    expectedPkgName,
                 )
                 try {
                     ContextCompat.startForegroundService(context, intent)

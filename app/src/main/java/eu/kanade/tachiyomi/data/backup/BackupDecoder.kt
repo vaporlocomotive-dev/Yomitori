@@ -16,6 +16,7 @@ import uy.kohesive.injekt.api.get
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
@@ -67,12 +68,14 @@ class BackupDecoder(
     }
 
     internal fun decode(inputStream: InputStream): Backup {
-        val backupBytes = BoundedInputStream(inputStream, maxInputBytes).source().buffer().use { source ->
+        val boundedInput = BoundedInputStream(inputStream, maxInputBytes)
+        val backupBytes = boundedInput.source().buffer().use { source ->
             if (!source.request(2)) {
                 throw corruptBackupException()
             }
             val peeked = source.peek()
             val magic = ((peeked.readByte().toInt() and 0xff) shl 8) or (peeked.readByte().toInt() and 0xff)
+            val isGzip = magic == MAGIC_GZIP_SIGNATURE
             val decodedSource = when (magic) {
                 MAGIC_GZIP_SIGNATURE -> source.gzip().buffer() // 0x1f8b is gzip magic bytes
                 MAGIC_JSON_SIGNATURE1, MAGIC_JSON_SIGNATURE2, MAGIC_JSON_SIGNATURE3 -> {
@@ -80,7 +83,9 @@ class BackupDecoder(
                 }
                 else -> source
             }
-            decodedSource.use { readBoundedBytes(it, maxDecodedBytes) }
+            decodedSource.use {
+                readBoundedBytes(it, maxDecodedBytes, boundedInput.takeIf { isGzip })
+            }
         }
 
         WireValidator(backupBytes, maxWireFields, ::corruptBackupException).validate()
@@ -99,12 +104,19 @@ class BackupDecoder(
     private fun corruptBackupException(): IOException =
         IOException(context.stringResource(MR.strings.invalid_backup_file_unknown))
 
-    private fun readBoundedBytes(source: BufferedSource, maxBytes: Int): ByteArray {
+    private fun readBoundedBytes(
+        source: BufferedSource,
+        maxBytes: Int,
+        compressedInput: BoundedInputStream? = null,
+    ): ByteArray {
         require(maxBytes >= 0) { "maxBytes must be non-negative" }
         val output = ByteArrayOutputStream()
         val buffer = ByteArray(READ_BUFFER_BYTES)
         var total = 0
         while (true) {
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedIOException("Backup decoding interrupted")
+            }
             val remaining = maxBytes - total
             val toRead = minOf(buffer.size.toLong(), remaining.toLong() + 1L).toInt()
             val count = source.read(buffer, 0, toRead)
@@ -115,6 +127,12 @@ class BackupDecoder(
             }
             output.write(buffer, 0, count)
             total += count
+            if (compressedInput != null &&
+                total > EXPANSION_RATIO_MIN_BYTES &&
+                total.toLong() > maxOf(1L, compressedInput.totalRead) * MAX_EXPANSION_RATIO
+            ) {
+                throw IOException("Backup file exceeds maximum compression expansion ratio")
+            }
         }
     }
 
@@ -122,7 +140,8 @@ class BackupDecoder(
         private val delegate: InputStream,
         private val maxBytes: Long,
     ) : InputStream() {
-        private var totalRead = 0L
+        var totalRead = 0L
+            private set
 
         override fun read(): Int {
             val value = delegate.read()
@@ -275,6 +294,8 @@ class BackupDecoder(
         const val MAX_WIRE_FIELDS = 2_000_000
 
         private const val READ_BUFFER_BYTES = 8 * 1024
+        private const val EXPANSION_RATIO_MIN_BYTES = 1 * 1024 * 1024
+        private const val MAX_EXPANSION_RATIO = 100L
         private const val MAGIC_GZIP_SIGNATURE = 0x1f8b
         private const val MAGIC_JSON_SIGNATURE1 = 0x7b7d // `{}`
         private const val MAGIC_JSON_SIGNATURE2 = 0x7b22 // `{"`

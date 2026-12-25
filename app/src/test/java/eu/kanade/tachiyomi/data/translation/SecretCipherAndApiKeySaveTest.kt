@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.translation
 
 import eu.kanade.presentation.more.settings.screen.ApiKeySaveResult
 import eu.kanade.presentation.more.settings.screen.confirmTranslationApiKeyChange
+import eu.kanade.presentation.more.settings.screen.confirmTranslationFallbackApiKeyChange
 import eu.kanade.tachiyomi.data.backup.TranslationSettingsRestoreFence
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -138,5 +139,76 @@ class SecretCipherAndApiKeySaveTest {
         assertFalse(prefs.setApiKey("deepseek", "new-deepseek-key"))
         assertFalse(store.getString("translation_api_key_enc").isSet())
         assertEquals("legacy-deepseek-key", store.getString("translation_api_key").get())
+    }
+
+    @Test
+    fun `confirmTranslationFallbackApiKeyChange uses dedicated slot and honors restoreFence`() {
+        val store = TestStringPreferenceStore()
+        val crypto = ControllableCrypto(failEncrypt = false)
+        val prefs = TranslationPreferences(store, crypto)
+        prefs.provider.set("custom")
+        prefs.fallbackProvider.set("custom")
+        assertTrue(prefs.setApiKey("custom", "primary-key"))
+
+        val fence = TranslationSettingsRestoreFence()
+        val rev = fence.state.value.revision
+
+        assertEquals(
+            ApiKeySaveResult.SAVED,
+            confirmTranslationFallbackApiKeyChange(fence, rev, "custom", "fallback-key", prefs),
+        )
+        assertEquals("enc:primary-key", store.getString("translation_api_key_enc__custom").get())
+        assertEquals("enc:fallback-key", store.getString("translation_fallback_api_key_enc__custom").get())
+
+        crypto.failEncrypt = true
+        assertEquals(
+            ApiKeySaveResult.ENCRYPTION_FAILED,
+            confirmTranslationFallbackApiKeyChange(fence, rev, "custom", "other-key", prefs),
+        )
+        assertEquals("enc:fallback-key", store.getString("translation_fallback_api_key_enc__custom").get())
+
+        assertEquals(
+            ApiKeySaveResult.SAVED,
+            confirmTranslationFallbackApiKeyChange(fence, rev, "custom", "", prefs),
+        )
+        assertEquals("", prefs.fallbackApiKeyFor("custom").get())
+        assertEquals("primary-key", prefs.apiKeyFor("custom").get())
+
+        crypto.failEncrypt = false
+        fence.beginRestore().use {
+            assertEquals(
+                ApiKeySaveResult.STALE_OR_RESTORING,
+                confirmTranslationFallbackApiKeyChange(fence, rev, "custom", "blocked-key", prefs),
+            )
+        }
+        assertEquals("", prefs.fallbackApiKeyFor("custom").get())
+    }
+
+    @Test
+    fun `resolveFallbackApiKey isolates different providers and different custom endpoints`() {
+        val store = TestStringPreferenceStore()
+        val prefs = TranslationPreferences(store, ControllableCrypto())
+        prefs.provider.set("custom")
+        prefs.apiBase.set("https://primary.example/v1")
+        prefs.setApiKey("custom", "primary-secret")
+        prefs.fallbackEnabled.set(true)
+
+        // Same provider, blank fallback base (inherits primary base) -> falls back to primary key.
+        prefs.fallbackProvider.set("")
+        prefs.fallbackApiBase.set("")
+        assertEquals("primary-secret", TranslationEngineService.resolveFallbackApiKey(prefs))
+
+        // Same editable provider, different explicit fallback base -> must NOT leak primary key.
+        prefs.fallbackApiBase.set("https://other.example/v1")
+        assertEquals("", TranslationEngineService.resolveFallbackApiKey(prefs))
+
+        // Dedicated fallback key wins over primary.
+        prefs.setFallbackApiKey("custom", "fallback-secret")
+        assertEquals("fallback-secret", TranslationEngineService.resolveFallbackApiKey(prefs))
+
+        // Different provider with blank dedicated key -> must NOT leak primary key.
+        prefs.fallbackProvider.set("openai")
+        prefs.fallbackApiBase.set("")
+        assertEquals("", TranslationEngineService.resolveFallbackApiKey(prefs))
     }
 }

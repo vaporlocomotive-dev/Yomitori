@@ -289,6 +289,15 @@ class SecurityNetworkAndUpdaterTest {
 
         ExtensionLoader.validateExtensionArchiveInfo(
             pkgInfo = validPkg,
+            currentExtension = null,
+            expectedPkgName = "eu.kanade.tachiyomi.extension.en.sample",
+            expectedVersionCode = 13L,
+            signaturesProvider = { listOf(expectedHash) },
+            versionCodeProvider = { 12L },
+        ) shouldBe false
+
+        ExtensionLoader.validateExtensionArchiveInfo(
+            pkgInfo = validPkg,
             currentExtension = currentPkg,
             expectedPkgName = "eu.kanade.tachiyomi.extension.en.sample",
             expectedSignatureHash = expectedHash,

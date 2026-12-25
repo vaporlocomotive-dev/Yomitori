@@ -11,6 +11,7 @@ import eu.kanade.tachiyomi.util.storage.getUriCompat
 import eu.kanade.tachiyomi.util.system.toShareIntent
 import eu.kanade.tachiyomi.util.system.toWebLinkShareIntent
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -95,7 +96,7 @@ class ShareChooserGrantTest {
     }
 
     @Test
-    fun diagnosticChooserRetainsReadGrantsForBothAttachments() {
+    fun diagnosticChooserSharesOnlySafeSummary() {
         check(context.packageName == "app.yomitori.yakuyomi.audit")
         val root = Files.createTempDirectory(context.filesDir.toPath(), "chooser-test-").toFile()
         try {
@@ -109,12 +110,14 @@ class ShareChooserGrantTest {
             }
             val dir = File(root, "diagnostics").apply { check(mkdir()) }
             File(dir, "yakuyomi-trace.log").writeText("fixture")
-            val crash = File(dir, "native-crash-fixture.pb").apply { writeBytes(byteArrayOf(1, 2)) }
+            File(dir, "native-crash-fixture.pb").writeBytes(byteArrayOf(1, 2))
             assertTrue(TraceLog.shareLog(isolated))
-            val uris = listOf(File(dir, "yakuyomi-trace-share.log").getUriCompat(context), crash.getUriCompat(context))
+            val summary = File(dir, "yakuyomi-trace-share.log")
+            val uris = listOf(summary.getUriCompat(context))
             val send = assertReadGrant(chooser, uris)
-            assertEquals(Intent.ACTION_SEND_MULTIPLE, send.action)
-            assertEquals(uris, IntentCompat.getParcelableArrayListExtra(send, Intent.EXTRA_STREAM, Uri::class.java))
+            assertEquals(Intent.ACTION_SEND, send.action)
+            assertEquals(uris.single(), IntentCompat.getParcelableExtra(send, Intent.EXTRA_STREAM, Uri::class.java))
+            assertFalse(summary.readText().contains("fixture"))
         } finally {
             check(root.deleteRecursively())
         }

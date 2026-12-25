@@ -246,9 +246,9 @@ internal class OnlineTranslatedPageLoader(
         val hit = captured(target)
         val held = hit?.let { runCatchingNonFatal { cacheStore.retain(it.entry) } }
         if (hit != null && held != null) {
-            var launched = false
+            var job: kotlinx.coroutines.Job? = null
             try {
-                scope.launch {
+                job = scope.launch {
                     held.use {
                         // Existing manual writes drain this owner first. Keep their method/original
                         // choice instead of undoing it automatically when the user revisits the page.
@@ -264,9 +264,9 @@ internal class OnlineTranslatedPageLoader(
                         }
                     }
                 }
-                launched = true
+                job.invokeOnCompletion { held.close() }
             } finally {
-                if (!launched) held.close()
+                if (job == null) held.close()
             }
         } else {
             held?.close()

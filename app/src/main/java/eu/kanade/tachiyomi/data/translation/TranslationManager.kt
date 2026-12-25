@@ -179,6 +179,7 @@ class TranslationManager(private val context: Context) {
     private var nightPauseTouchedBeforeRestore = false
     private val resumedMangaKeysBeforeRestore = mutableSetOf<QueuePoolKey>()
     private val clearedPendingTranslateBeforeRestore = mutableSetOf<Long>()
+    private val clearedPendingBatchTranslateBeforeRestore = mutableSetOf<Long>()
     private val clearedPendingNightBeforeRestore = mutableSetOf<Long>()
 
     /**
@@ -270,6 +271,7 @@ class TranslationManager(private val context: Context) {
      * 超過 [PENDING_MARK_TTL_MS] 的（下載早就被取消的章，別讓多年後的一次下載還被當成「要翻」）。
      */
     private val pendingTranslate = HashMap<Long, Long>()
+    private val pendingBatchTranslate = HashMap<Long, Long>()
     private val pendingTranslationDispatch = PendingTranslationDispatch(trackDownloadCancellation = true)
     private val sessionChapterManga = HashMap<Long, Long>()
     private var activeTranslateRun: Pair<Entry, CompletableDeferred<Unit>>? = null
@@ -296,20 +298,74 @@ class TranslationManager(private val context: Context) {
 
     /** 清掉某章的「待翻譯」標記（已排入後由 [Downloader] 呼叫，避免殘留）。 */
     fun clearPending(chapterId: Long) {
-        val removed = synchronized(lock) {
-            if (!restored) clearedPendingTranslateBeforeRestore.add(chapterId)
-            pendingTranslate.remove(chapterId) != null
+        val (beforeRestore, removed) = synchronized(lock) {
+            val pre = !restored
+            if (pre) clearedPendingTranslateBeforeRestore.add(chapterId)
+            pre to (pendingTranslate.remove(chapterId) != null)
+        }
+        if (beforeRestore) removePendingMarkOutsideLock(TranslationStore.PendingMarkKind.TRANSLATE, chapterId)
+        if (removed) persist()
+    }
+
+    /** Mark chapters to be queued for translation (in normal FIFO order) once their downloads finish. */
+    fun markForBatchTranslate(chapterIds: Collection<Long>) {
+        if (chapterIds.isEmpty()) return
+        val now = System.currentTimeMillis()
+        for (chapterId in chapterIds) {
+            pendingTranslationDispatch.mark(chapterId) {
+                synchronized(lock) {
+                    if (!restored) clearedPendingBatchTranslateBeforeRestore.remove(chapterId)
+                    pendingBatchTranslate[chapterId] = now
+                }
+            }
+        }
+        persist()
+    }
+
+    fun isPendingBatchTranslate(chapterId: Long): Boolean = synchronized(lock) { chapterId in pendingBatchTranslate }
+
+    fun clearPendingBatch(chapterId: Long) {
+        val (beforeRestore, removed) = synchronized(lock) {
+            val pre = !restored
+            if (pre) clearedPendingBatchTranslateBeforeRestore.add(chapterId)
+            pre to (pendingBatchTranslate.remove(chapterId) != null)
+        }
+        if (beforeRestore) {
+            removePendingMarkOutsideLock(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, chapterId)
         }
         if (removed) persist()
     }
 
+    /** Clears only a pending batch-translation mark inside the download dispatch boundary. */
+    fun cancelPendingBatch(chapterId: Long) {
+        val beforeRestore = !synchronized(lock) { restored }
+        val persistedPending = beforeRestore &&
+            translationStore.hasPendingMark(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, chapterId)
+        pendingTranslationDispatch.cancel(
+            chapterId,
+            hasPending = { persistedPending || isPendingBatchTranslate(chapterId) },
+        ) {
+            clearPendingBatch(chapterId)
+        }
+    }
+
     /** Reader stop and completion enqueue share a boundary; stale pending reads cannot enqueue afterward. */
-    fun cancelPendingTranslation(chapterId: Long) = pendingTranslationDispatch.cancel(
-        chapterId,
-        hasPending = { isPendingTranslate(chapterId) },
-    ) {
-        clearPending(chapterId)
-        cancelTranslation(listOf(chapterId))
+    fun cancelPendingTranslation(chapterId: Long) {
+        val beforeRestore = !synchronized(lock) { restored }
+        val persistedPending = beforeRestore && (
+            translationStore.hasPendingMark(TranslationStore.PendingMarkKind.TRANSLATE, chapterId) ||
+                translationStore.hasPendingMark(TranslationStore.PendingMarkKind.BATCH_TRANSLATE, chapterId)
+            )
+        pendingTranslationDispatch.cancel(
+            chapterId,
+            hasPending = {
+                persistedPending || isPendingTranslate(chapterId) || isPendingBatchTranslate(chapterId)
+            },
+        ) {
+            clearPending(chapterId)
+            clearPendingBatch(chapterId)
+            cancelTranslation(listOf(chapterId))
+        }
     }
 
     fun onDownloadedForTranslation(manga: Manga, chapter: Chapter): Boolean =
@@ -318,6 +374,7 @@ class TranslationManager(private val context: Context) {
     internal fun onDownloadedForTranslationOutcome(manga: Manga, chapter: Chapter): PendingTranslationDispatch.Outcome =
         pendingTranslationDispatch.onDownloadedOutcome(chapter.id) {
             val pending = isPendingTranslate(chapter.id)
+            val pendingBatch = !pending && isPendingBatchTranslate(chapter.id)
             if (pending) {
                 // This intent predates the completed download. Retain it as a durable QUEUE entry
                 // even while the master switch is OFF; admission itself must not start work then.
@@ -328,6 +385,16 @@ class TranslationManager(private val context: Context) {
                     method = liveInpaintMethod(),
                 )
                 clearPending(chapter.id)
+                clearPendingBatch(chapter.id)
+                true
+            } else if (pendingBatch) {
+                enqueueTranslations(
+                    manga,
+                    listOf(chapter),
+                    atFront = false,
+                    method = translationPreferences.inpaintMethod.get(),
+                )
+                clearPendingBatch(chapter.id)
                 true
             } else if (isReady() && !isSourceExcluded(manga)) {
                 translate(manga, listOf(chapter))
@@ -365,13 +432,45 @@ class TranslationManager(private val context: Context) {
 
     /** 丟掉「下載完要產生夜讀版」標記（做不了，或使用者取消了）。 */
     private fun dropPendingNight(chapterId: Long, why: String) {
-        val removed = synchronized(lock) {
-            if (!restored) clearedPendingNightBeforeRestore.add(chapterId)
-            pendingNight.remove(chapterId) != null
+        val (beforeRestore, removed) = synchronized(lock) {
+            val pre = !restored
+            if (pre) clearedPendingNightBeforeRestore.add(chapterId)
+            pre to (pendingNight.remove(chapterId) != null)
+        }
+        if (beforeRestore) {
+            removePendingMarkOutsideLock(TranslationStore.PendingMarkKind.NIGHT, chapterId)
         }
         if (!removed) return
         TraceLog.log("queue", "night request dropped c=$chapterId: $why")
         persist()
+    }
+
+    /**
+     * 在 [persistLock] 下重檢狀態後移除尚未還原的持久化待處理標記（鎖序永遠為 `persistLock -> lock`，且不持 [lock] 做磁碟 I/O）：
+     * 若同時有重新標記或 `restoreAsync()`/`persist()` 已完成，則跳過過期刪除。
+     */
+    private fun removePendingMarkOutsideLock(kind: TranslationStore.PendingMarkKind, chapterId: Long) {
+        synchronized(persistLock) {
+            val stillCleared = synchronized(lock) {
+                when (kind) {
+                    TranslationStore.PendingMarkKind.TRANSLATE ->
+                        !restored &&
+                            chapterId in clearedPendingTranslateBeforeRestore &&
+                            chapterId !in pendingTranslate
+                    TranslationStore.PendingMarkKind.BATCH_TRANSLATE ->
+                        !restored &&
+                            chapterId in clearedPendingBatchTranslateBeforeRestore &&
+                            chapterId !in pendingBatchTranslate
+                    TranslationStore.PendingMarkKind.NIGHT ->
+                        !restored &&
+                            chapterId in clearedPendingNightBeforeRestore &&
+                            chapterId !in pendingNight
+                }
+            }
+            if (stillCleared) {
+                translationStore.removePendingMark(kind, chapterId)
+            }
+        }
     }
 
     /**
@@ -592,9 +691,11 @@ class TranslationManager(private val context: Context) {
         ids.forEach { id ->
             if (!restored) {
                 if (clearedPendingTranslateBeforeRestore.add(id)) cleared = true
+                if (clearedPendingBatchTranslateBeforeRestore.add(id)) cleared = true
                 if (clearedPendingNightBeforeRestore.add(id)) cleared = true
             }
             if (pendingTranslate.remove(id) != null) cleared = true
+            if (pendingBatchTranslate.remove(id) != null) cleared = true
             if (pendingNight.remove(id) != null) cleared = true
         }
         return cleared
@@ -785,7 +886,11 @@ class TranslationManager(private val context: Context) {
     private fun persistLocked() {
         var marks = TranslationStore.PendingMarks()
         val snapshot = synchronized(lock) {
-            marks = TranslationStore.PendingMarks(translate = HashMap(pendingTranslate), night = HashMap(pendingNight))
+            marks = TranslationStore.PendingMarks(
+                translate = HashMap(pendingTranslate),
+                night = HashMap(pendingNight),
+                batchTranslate = HashMap(pendingBatchTranslate),
+            )
             entries.map {
                 TranslationStore.Saved(
                     mangaId = it.manga.id,
@@ -910,6 +1015,11 @@ class TranslationManager(private val context: Context) {
                                 pendingTranslate.putIfAbsent(id, at)
                             }
                         }
+                        marks.batchTranslate.forEach { (id, at) ->
+                            if (id !in clearedPendingBatchTranslateBeforeRestore) {
+                                pendingBatchTranslate.putIfAbsent(id, at)
+                            }
+                        }
                         marks.night.forEach { (id, at) ->
                             if (id !in clearedPendingNightBeforeRestore) {
                                 pendingNight.putIfAbsent(id, at)
@@ -919,6 +1029,7 @@ class TranslationManager(private val context: Context) {
                         nightPauseTouchedBeforeRestore = false
                         resumedMangaKeysBeforeRestore.clear()
                         clearedPendingTranslateBeforeRestore.clear()
+                        clearedPendingBatchTranslateBeforeRestore.clear()
                         clearedPendingNightBeforeRestore.clear()
                         restored = true
                     }
@@ -1462,7 +1573,7 @@ class TranslationManager(private val context: Context) {
 
     private fun cancelWhere(chapterIds: List<Long>, match: (Entry) -> Boolean) {
         val ids = chapterIds.toHashSet()
-        val removed = synchronized(lock) {
+        val (removed, removedNightBeforeRestore) = synchronized(lock) {
             val hit: (Entry) -> Boolean = { it.chapter.id in ids && match(it) }
             // 正在跑的項被取消 → 它那條消費者的逐頁迴圈下一頁停下、移除
             listOfNotNull(activeTranslateRun, activeNightRun).forEach { (entry, _) ->
@@ -1471,8 +1582,11 @@ class TranslationManager(private val context: Context) {
             val removed = entries.filter(hit)
             entries.removeAll(hit)
             pruneOrphanPausedKeysLocked() // 單章取消把某組刪空 → 那組的整本暫停鍵也丟掉
-            dropPendingNightForCancelledLocked(removed)
-            removed
+            val preRestoreNightIds = dropPendingNightForCancelledLocked(removed)
+            removed to preRestoreNightIds
+        }
+        removedNightBeforeRestore.forEach {
+            removePendingMarkOutsideLock(TranslationStore.PendingMarkKind.NIGHT, it)
         }
         publishPaused()
         publish()
@@ -1483,15 +1597,20 @@ class TranslationManager(private val context: Context) {
 
     /**
      * 使用者取消了某章的夜讀項（單列 ✕、整本取消、清空）：連「下載完要產生夜讀版」標記一起丟，別等翻完又把它排回來。
-     * 在 [lock] 下；呼叫端之後會 [persist]。
+     * 在 [lock] 下；呼叫端在 [lock] 外清掉尚未還原的持久化標記，之後會 [persist]。
      */
-    private fun dropPendingNightForCancelledLocked(removed: List<Entry>) {
+    private fun dropPendingNightForCancelledLocked(removed: List<Entry>): Set<Long> {
+        val preRestoreNightIds = LinkedHashSet<Long>()
         removed.forEach {
             if (it.nightRender) {
-                if (!restored) clearedPendingNightBeforeRestore.add(it.chapter.id)
+                if (!restored) {
+                    clearedPendingNightBeforeRestore.add(it.chapter.id)
+                    preRestoreNightIds.add(it.chapter.id)
+                }
                 pendingNight.remove(it.chapter.id)
             }
         }
+        return preRestoreNightIds
     }
 
     /**
@@ -1599,7 +1718,7 @@ class TranslationManager(private val context: Context) {
     /** 整本取消（只該 pool 那組）：移除該組所有章（含正在跑的：停它那條在頁邊界後移除）、清其整本暫停旗標。 */
     fun cancelManga(mangaId: Long, night: Boolean) {
         val key = QueuePoolKey(mangaId, night)
-        val removed = synchronized(lock) {
+        val (removed, removedNightBeforeRestore) = synchronized(lock) {
             entries.forEach {
                 val runningThis = it.status == TranslationItem.Status.TRANSLATING && it.poolKey == key
                 if (runningThis) setStop(night, true)
@@ -1608,8 +1727,11 @@ class TranslationManager(private val context: Context) {
             entries.removeAll { it.poolKey == key }
             pausedMangaKeys.remove(key)
             if (!restored) resumedMangaKeysBeforeRestore.add(key)
-            dropPendingNightForCancelledLocked(removed)
-            removed
+            val preRestoreNightIds = dropPendingNightForCancelledLocked(removed)
+            removed to preRestoreNightIds
+        }
+        removedNightBeforeRestore.forEach {
+            removePendingMarkOutsideLock(TranslationStore.PendingMarkKind.NIGHT, it)
         }
         publishPaused()
         publish()
@@ -1664,37 +1786,32 @@ class TranslationManager(private val context: Context) {
         persist()
     }
 
-    /** 重試失敗的章（重新排隊；含夜讀項，總開關關著的那類維持 ERROR 不動）。 */
-    fun retry(chapterIds: List<Long>, kind: TranslationItem.Kind? = null) {
-        if (chapterIds.isEmpty()) return
-        retryInternal(chapterIds.toHashSet(), kind)
+    /** 重試失敗的章（重新排隊；含夜讀項，總開關關著的那類維持 ERROR 不動）。
+     * @return 實際由 ERROR 轉為 QUEUE 的項目數。 */
+    fun retry(chapterIds: List<Long>, kind: TranslationItem.Kind? = null): Int {
+        if (chapterIds.isEmpty()) return 0
+        return retryInternal(chapterIds.toHashSet(), kind)
     }
 
     /** Retry a single failed chapter item in its pool, clearing item and manga pause holds. */
-    fun retryChapter(chapterId: Long, kind: TranslationItem.Kind? = null) {
+    fun retryChapter(chapterId: Long, kind: TranslationItem.Kind? = null): Int =
         retryInternal(hashSetOf(chapterId), kind = kind)
-    }
 
-    private fun retryInternal(chapterIds: Set<Long>, kind: TranslationItem.Kind?) {
-        if (!anyEnabled()) return // 兩個總開關都關：沒有消費者能動、不重試
-        val kinds = synchronized(lock) {
-            entries.filter {
-                it.chapter.id in chapterIds &&
-                    (kind == null || it.kind == kind) &&
-                    it.status == TranslationItem.Status.ERROR &&
-                    kindEnabled(it.nightRender)
-            }
-                .onEach {
-                    it.status = TranslationItem.Status.QUEUE
-                    it.failureCode = null
-                    it.failureHttpCode = null
-                    it.paused = false // 明確重試 → 連單章暫停一起解除
-                    pausedMangaKeys.remove(it.poolKey)
-                    if (!restored) resumedMangaKeysBeforeRestore.add(it.poolKey)
-                }
-                .mapTo(HashSet()) { it.nightRender }
+    private fun retryInternal(chapterIds: Set<Long>, kind: TranslationItem.Kind?): Int {
+        if (!anyEnabled()) return 0 // 兩個總開關都關：沒有消費者能動、不重試
+        val (kinds, retried) = synchronized(lock) {
+            retryFailedEntries(
+                entries = entries,
+                chapterIds = chapterIds,
+                kind = kind,
+                canRetryTranslate = kindEnabled(false),
+                canRetryNight = kindEnabled(true),
+                pausedMangaKeys = pausedMangaKeys,
+                resumedMangaKeysBeforeRestore = resumedMangaKeysBeforeRestore,
+                restored = restored,
+            )
         }
-        if (kinds.isEmpty()) return
+        if (kinds.isEmpty()) return 0
         publishPaused()
         publish()
         kinds.forEach { setPoolPaused(it, false) } // 重試 → 只解除被重試那類 pool 的暫停、直接開跑
@@ -1702,6 +1819,7 @@ class TranslationManager(private val context: Context) {
         if (false in kinds) ensureTranslateDrain()
         TranslationJob.start(context)
         persist()
+        return retried
     }
 
     /**
@@ -1736,15 +1854,23 @@ class TranslationManager(private val context: Context) {
 
     /** 清空佇列（含兩條正在跑的章：各自中止後移除）。 */
     fun clearQueue() {
-        synchronized(lock) {
+        val removedNightBeforeRestore = synchronized(lock) {
             entries.forEach { if (it.status == TranslationItem.Status.TRANSLATING) setStop(it.nightRender, true) }
             // 使用者清空整個佇列＝這些章什麼都不要了：在等翻譯的夜讀標記一起丟（還在下載、不在佇列裡的章不受影響）
+            val preRestoreNightIds = LinkedHashSet<Long>()
             entries.forEach {
-                if (!restored) clearedPendingNightBeforeRestore.add(it.chapter.id)
+                if (!restored) {
+                    clearedPendingNightBeforeRestore.add(it.chapter.id)
+                    preRestoreNightIds.add(it.chapter.id)
+                }
                 pendingNight.remove(it.chapter.id)
             }
             entries.clear()
             pausedMangaKeys.clear() // 組都沒了，整本暫停鍵一起清（殘留會 hold 住下次自動排入的章）
+            preRestoreNightIds
+        }
+        removedNightBeforeRestore.forEach {
+            removePendingMarkOutsideLock(TranslationStore.PendingMarkKind.NIGHT, it)
         }
         publishPaused()
         publish()
@@ -2194,7 +2320,13 @@ class TranslationManager(private val context: Context) {
             // Commit successful pages even when another eligible page failed and the chapter needs a retry.
             suspend fun reRender(chapterDir: UniFile): ProcessResult {
                 var failure: TranslationFailureCode? = null
-                val rendered = pageTranslator.reRenderChapter(chapterDir, method, onProgress, shouldStop) {
+                val rendered = pageTranslator.reRenderChapter(
+                    chapterDir,
+                    method,
+                    onProgress,
+                    shouldStop,
+                    readingDirection = readingDirection,
+                ) {
                     failure = it
                 }
                 synchronized(lock) {
@@ -2909,6 +3041,37 @@ class TranslationManager(private val context: Context) {
                     allowDotFile = true,
                 ) ?: throw java.io.IOException("Cannot write archive file")
             }
+        }
+
+        /** Caller holds the queue lock. Transitions matching ERROR rows to QUEUE and returns their pools + count. */
+        internal fun retryFailedEntries(
+            entries: MutableList<Entry>,
+            chapterIds: Set<Long>,
+            kind: TranslationItem.Kind?,
+            canRetryTranslate: Boolean,
+            canRetryNight: Boolean,
+            pausedMangaKeys: MutableSet<QueuePoolKey>,
+            resumedMangaKeysBeforeRestore: MutableSet<QueuePoolKey>,
+            restored: Boolean,
+        ): Pair<Set<Boolean>, Int> {
+            var retried = 0
+            val kinds = entries.filter {
+                it.chapter.id in chapterIds &&
+                    (kind == null || it.kind == kind) &&
+                    it.status == TranslationItem.Status.ERROR &&
+                    if (it.nightRender) canRetryNight else canRetryTranslate
+            }
+                .onEach {
+                    it.status = TranslationItem.Status.QUEUE
+                    it.failureCode = null
+                    it.failureHttpCode = null
+                    it.paused = false // 明確重試 → 連單章暫停一起解除
+                    pausedMangaKeys.remove(it.poolKey)
+                    if (!restored) resumedMangaKeysBeforeRestore.add(it.poolKey)
+                    retried++
+                }
+                .mapTo(HashSet()) { it.nightRender }
+            return kinds to retried
         }
 
         /** Caller holds the queue lock. Storage root switch invalidates all session-cached chapter outputs. */

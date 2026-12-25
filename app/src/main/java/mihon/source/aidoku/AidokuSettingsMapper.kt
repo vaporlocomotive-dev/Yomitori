@@ -401,7 +401,7 @@ internal object AidokuSettingsMapper {
                     }.let(container::addPreference)
                 }
                 "link" -> {
-                    val targetUrl = def.url?.trim()?.toHttpUrlOrNull()?.toString() ?: continue
+                    val targetUrl = sanitizeExternalHttpUrl(def.url) ?: continue
                     Preference(context).apply {
                         title = def.title.ifBlank { targetUrl }
                         summary = def.subtitle ?: targetUrl
@@ -436,7 +436,7 @@ internal object AidokuSettingsMapper {
                     }.let(container::addPreference)
                 }
                 "login" -> {
-                    val safeUrl = def.url?.trim()?.toHttpUrlOrNull()?.toString()
+                    val safeUrl = sanitizeExternalHttpUrl(def.url)
                     val urlHost = safeUrl?.toUri()?.host?.takeIf { it.isNotBlank() }
                     Preference(context).apply {
                         if (def.key.isNotBlank()) key = def.key
@@ -504,6 +504,17 @@ internal object AidokuSettingsMapper {
             max?.let { append(if (it % 1.0 == 0.0) it.toInt() else it) }
             append(")")
         }
+    }
+
+    internal fun sanitizeExternalHttpUrl(rawUrl: String?): String? {
+        if (rawUrl == null || rawUrl.any(Char::isISOControl)) return null
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return null
+        val parsed = trimmed.toHttpUrlOrNull() ?: return null
+        if (parsed.host.isBlank() || parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+            return null
+        }
+        return parsed.toString()
     }
 
     private fun isSensitiveSettingKey(key: String): Boolean {

@@ -84,7 +84,9 @@ class PreferenceRestorerFenceTest {
 
         fun assertCredentialPolicy() {
             CREDENTIAL_KEYS.forEach { key ->
-                if (key == CUSTOM_KEY || key == SAKURA_KEY) {
+                if (key == CUSTOM_KEY || key == SAKURA_KEY ||
+                    key == FALLBACK_CUSTOM_KEY || key == FALLBACK_SAKURA_KEY
+                ) {
                     assertFalse(store.getString(key).isSet(), "Changed endpoint must clear custom credentials")
                 } else {
                     assertEquals("existing-fixture-credential", store.getString(key).get())
@@ -204,6 +206,8 @@ class PreferenceRestorerFenceTest {
         const val MODEL = "translation_model"
         const val CUSTOM_KEY = "translation_api_key_enc__custom"
         const val SAKURA_KEY = "translation_api_key_enc__sakura"
+        const val FALLBACK_CUSTOM_KEY = "translation_fallback_api_key_enc__custom"
+        const val FALLBACK_SAKURA_KEY = "translation_fallback_api_key_enc__sakura"
         const val BASE_A = "https://source-a.invalid/v1"
         const val BASE_B = "https://source-b.invalid/v1"
         val CREDENTIAL_KEYS = listOf(
@@ -211,9 +215,16 @@ class PreferenceRestorerFenceTest {
             "translation_api_key_enc",
             CUSTOM_KEY,
             SAKURA_KEY,
+            FALLBACK_CUSTOM_KEY,
+            FALLBACK_SAKURA_KEY,
             "translation_api_key_enc__openai",
         )
-        val CREDENTIAL_DELETIONS = listOf("delete:$CUSTOM_KEY", "delete:$SAKURA_KEY")
+        val CREDENTIAL_DELETIONS = listOf(
+            "delete:$CUSTOM_KEY",
+            "delete:$SAKURA_KEY",
+            "delete:$FALLBACK_CUSTOM_KEY",
+            "delete:$FALLBACK_SAKURA_KEY",
+        )
 
         fun backup() =
             CREDENTIAL_KEYS.map { BackupPreference(it, StringPreferenceValue("imported-fixture-credential")) } + listOf(

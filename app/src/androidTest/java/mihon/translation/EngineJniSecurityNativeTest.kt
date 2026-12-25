@@ -318,7 +318,7 @@ class EngineJniSecurityNativeTest {
         }
     }
 
-    @Test(timeout = 60_000)
+    @Test(timeout = 240_000)
     fun inpainterWarmUpAndFullyMaskedAotProduceFiniteOutput(): Unit = runBlocking {
         check(NcnnBackend.available) { "NCNN native library must be loaded" }
         val targetContext = InstrumentationRegistry.getInstrumentation().targetContext

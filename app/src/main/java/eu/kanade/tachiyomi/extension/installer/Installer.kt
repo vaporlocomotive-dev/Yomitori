@@ -46,8 +46,8 @@ abstract class Installer(private val service: Service) {
      * @param downloadId Download ID as known by [ExtensionManager]
      * @param uri Uri of APK to install
      */
-    fun addToQueue(downloadId: Long, uri: Uri) {
-        queue.add(Entry(downloadId, uri))
+    fun addToQueue(downloadId: Long, uri: Uri, expectedPkgName: String) {
+        queue.add(Entry(downloadId, uri, expectedPkgName))
         checkQueue()
     }
 
@@ -149,7 +149,7 @@ abstract class Installer(private val service: Service) {
      * @param downloadId Download ID as known by [ExtensionManager]
      * @param uri Uri of APK to install
      */
-    data class Entry(val downloadId: Long, val uri: Uri)
+    data class Entry(val downloadId: Long, val uri: Uri, val expectedPkgName: String)
 
     init {
         val filter = IntentFilter(ACTION_CANCEL_QUEUE)

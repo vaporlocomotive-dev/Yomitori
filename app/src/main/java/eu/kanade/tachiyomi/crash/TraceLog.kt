@@ -1,10 +1,7 @@
 package eu.kanade.tachiyomi.crash
 
 import android.app.ActivityManager
-import android.content.ClipData
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.os.Debug
 import android.os.SystemClock
 import androidx.core.content.getSystemService
@@ -12,10 +9,7 @@ import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.util.storage.getUriCompat
 import eu.kanade.tachiyomi.util.system.toShareIntent
 import li.joye.yakuyomi.engine.EngineTrace
-import tachiyomi.core.common.i18n.stringResource
-import tachiyomi.i18n.MR
 import java.io.File
-import java.nio.file.Files
 
 /**
  * 進階診斷用 trace 記錄器（**預設關**，由「翻譯設定 → 診斷紀錄」開關控制；見 [TranslationPreferences.diagnosticLog]）。
@@ -37,7 +31,6 @@ object TraceLog {
     private const val FILE = "yakuyomi-trace.log"
     private const val PREV_FILE = "yakuyomi-trace.prev.log" // 上一次啟動的紀錄（[init] 時輪替）
     private const val SHARE_FILE = "yakuyomi-trace-share.log" // 分享用：上一次＋本次合併
-    private const val TOMBSTONE_SHARE_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000 // 分享時只附 7 天內存下來的 tombstone
     private const val MAX_LINES = 8000 // ring buffer 上限（防單次 session 無限長；覆寫成本 = 目前行數）
 
     @Volatile
@@ -221,68 +214,22 @@ object TraceLog {
         return File(dir, FILE).also { sink = it }
     }
 
-    /**
-     * 把診斷 log 檔透過 FileProvider（authorities `${applicationId}.provider`）叫出系統分享。
-     * 不依賴 [init]——可直接讀私有目錄的既有檔（crash 重開 app 後回傳上次的紀錄）。
-     *
-     * 上次原生 crash 的 tombstone 原始檔（[NativeCrashReporter] 存的 `.pb`，最新一份）有的話一併附上；只附
-     * [TOMBSTONE_SHARE_MAX_AGE_MS] 以內存下來的：tombstone 是系統原檔、沒辦法像文字紀錄那樣遮蔽，幾週前的一次 crash
-     * 不該跟著之後每一次（為別的問題）分享出去。
-     * 只有紀錄 → 單檔 [Intent.ACTION_SEND]（text/plain，跟以前一樣）；有 tombstone → [Intent.ACTION_SEND_MULTIPLE]。
-     * 診斷紀錄沒開過、但有 tombstone 時只送 tombstone。兩種都沒有或分享失敗回 false。
-     */
-    @JvmOverloads
-    fun shareLog(context: Context, includeTombstone: Boolean = true): Boolean {
+    /** Share only bounded metadata, since trace text and tombstones can contain private data. */
+    fun shareLog(context: Context): Boolean {
         val dir = File(context.filesDir, DIR)
         val cur = File(dir, FILE)
         val prev = File(dir, PREV_FILE)
-        val canonicalDir = runCatching { dir.canonicalFile }.getOrNull()
-        val tombstone = if (includeTombstone && canonicalDir != null) {
-            NativeCrashReporter.savedTombstones(context).firstOrNull()
-                ?.takeIf { System.currentTimeMillis() - it.lastModified() <= TOMBSTONE_SHARE_MAX_AGE_MS }
-                ?.takeIf { candidate ->
-                    runCatching {
-                        !Files.isSymbolicLink(candidate.toPath()) &&
-                            candidate.isFile &&
-                            candidate.canonicalFile.parentFile == canonicalDir
-                    }.getOrDefault(false)
-                }
-        } else {
-            null
-        }
-        if (!cur.exists() && !prev.exists() && tombstone == null) return false
+        val hasTombstone = NativeCrashReporter.savedTombstones(context).isNotEmpty()
+        if (!cur.exists() && !prev.exists() && !hasTombstone) return false
         return runCatching {
-            val uris = ArrayList<Uri>()
-            if (cur.exists() || prev.exists()) {
-                // 上一次啟動（較早）在前、本次在後；兩份都再過一次遮蔽（舊檔可能是更新前寫的）
-                val f = File(dir, SHARE_FILE)
-                val parts = buildList {
-                    if (prev.exists()) add("==== previous launch ====\n" + prev.readText())
-                    if (cur.exists()) add("==== current launch ====\n" + cur.readText())
-                }
-                f.writeText(
-                    parts.joinToString("\n\n") { part -> part.lines().joinToString("\n") { redactSecrets(it) } },
-                )
-                uris += f.getUriCompat(context)
-            }
-            if (tombstone != null) uris += tombstone.getUriCompat(context)
-            val intent = if (uris.size == 1) {
-                uris[0].toShareIntent(context, if (tombstone == null) "text/plain" else "application/octet-stream")
-            } else {
-                val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                    type = "*/*"
-                    putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-                    clipData = ClipData.newRawUri(null, uris[0]).apply {
-                        uris.drop(1).forEach { addItem(ClipData.Item(it)) }
-                    }
-                    flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
-                }
-                Intent.createChooser(send, context.stringResource(MR.strings.action_share)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            }
-            context.startActivity(intent)
+            val f = File(dir, SHARE_FILE)
+            f.writeText(safeTraceSummary(cur.exists(), prev.exists(), hasTombstone))
+            context.startActivity(f.getUriCompat(context).toShareIntent(context, "text/plain"))
             true
         }.getOrDefault(false)
     }
 }
+
+internal fun safeTraceSummary(current: Boolean, previous: Boolean, tombstone: Boolean): String =
+    "Current trace available: $current\nPrevious trace available: $previous\n" +
+        "Native crash record available: $tombstone\nRaw traces and tombstones are excluded.\n"

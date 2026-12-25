@@ -268,12 +268,12 @@ class ModelDownloadManagerNightReleaseTest {
                 size = 10L,
                 sha256 = "b".repeat(64),
             )
-            var passedOrder: List<String> = emptyList()
+            val passedOrder = mutableListOf<String>()
             val manager = ModelDownloadManager(
                 context = testContext(tempDir.toFile()),
                 fetchManifest = { listOf(ngram, detector, ocr) },
                 ensureModels = { models, _, onPublished, _ ->
-                    passedOrder = models.map { it.name }
+                    passedOrder += models.map { it.name }
                     models.forEach(onPublished)
                 },
                 releaseEngine = {},
@@ -286,6 +286,49 @@ class ModelDownloadManagerNightReleaseTest {
 
             terminal shouldBe ModelDownloadManager.State.Done(ModelGroup.TRANSLATION)
             passedOrder shouldBe listOf("manga_det_v03.ncnn.bin", "manga_rec_v03.ncnn.bin", "manga_ngram_v03.bin")
+        }
+    }
+
+    @Test
+    fun `TRANSLATION download succeeds when optional ngram download fails`() {
+        runBlocking {
+            val ngram = RemoteModel(
+                role = "ocr",
+                name = "manga_ngram_v03.bin",
+                url = "https://models.invalid/manga_ngram_v03.bin",
+                size = 10L,
+                sha256 = "c".repeat(64),
+            )
+            val detector = RemoteModel(
+                role = "detector",
+                name = "manga_det_v03.ncnn.bin",
+                url = "https://models.invalid/manga_det_v03.ncnn.bin",
+                size = 10L,
+                sha256 = "a".repeat(64),
+            )
+            val published = mutableListOf<String>()
+            val manager = ModelDownloadManager(
+                context = testContext(tempDir.toFile()),
+                fetchManifest = { listOf(ngram, detector) },
+                ensureModels = { models, _, onPublished, _ ->
+                    if (models.any { it.name == "manga_ngram_v03.bin" }) {
+                        throw java.io.IOException("optional ngram unavailable")
+                    }
+                    models.forEach {
+                        published += it.name
+                        onPublished(it)
+                    }
+                },
+                releaseEngine = {},
+            )
+
+            manager.download(ModelGroup.TRANSLATION)
+            val terminal = withTimeout(5_000L) {
+                manager.state.first { it is ModelDownloadManager.State.Done || it is ModelDownloadManager.State.Error }
+            }
+
+            terminal shouldBe ModelDownloadManager.State.Done(ModelGroup.TRANSLATION)
+            published shouldBe listOf("manga_det_v03.ncnn.bin")
         }
     }
 }

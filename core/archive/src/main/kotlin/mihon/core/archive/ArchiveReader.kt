@@ -96,6 +96,21 @@ class ArchiveReader(pfd: ParcelFileDescriptor) : Closeable {
         const val MAX_ENTRIES = 100_000
         const val MAX_ARCHIVE_ENTRIES = 50_000
         const val MAX_IMAGE_PROBES = 4_096
+        private const val MAX_NAME_BYTES = 4_096
+        private const val MAX_TOTAL_NAME_BYTES = 8 * 1024 * 1024
+
+        private class NameBudget {
+            private var total = 0L
+
+            fun check(entry: ArchiveEntry) {
+                if ('\u0000' in entry.name) throw IOException("Archive entry name contains NUL character")
+                if (entry.name.length > MAX_NAME_BYTES) throw IOException("Archive entry name exceeds limit")
+                val length = entry.name.toByteArray(Charsets.UTF_8).size
+                if (length > MAX_NAME_BYTES) throw IOException("Archive entry name exceeds limit")
+                total += length
+                if (total > MAX_TOTAL_NAME_BYTES) throw IOException("Archive entry names exceed limit")
+            }
+        }
 
         fun boundedEntriesSequence(
             nextEntry: () -> ArchiveEntry?,
@@ -103,11 +118,13 @@ class ArchiveReader(pfd: ParcelFileDescriptor) : Closeable {
         ): Sequence<ArchiveEntry> {
             require(maxEntries >= 0) { "maxEntries must be non-negative" }
             var entryCount = 0
+            val names = NameBudget()
             return generateSequence {
                 val entry = nextEntry() ?: return@generateSequence null
                 if (++entryCount > maxEntries) {
                     throw IOException("Archive entry limit exceeded ($maxEntries)")
                 }
+                names.check(entry)
                 entry
             }
         }
@@ -119,11 +136,13 @@ class ArchiveReader(pfd: ParcelFileDescriptor) : Closeable {
         ): ArchiveEntry? {
             require(maxEntries >= 0) { "maxEntries must be non-negative" }
             var entryCount = 0
+            val names = NameBudget()
             while (true) {
                 val entry = nextEntry() ?: return null
                 if (++entryCount > maxEntries) {
                     throw IOException("Archive entry limit exceeded ($maxEntries)")
                 }
+                names.check(entry)
                 if (entry.isFile && entry.name == entryName) {
                     return entry
                 }
@@ -138,6 +157,7 @@ class ArchiveReader(pfd: ParcelFileDescriptor) : Closeable {
         ) {
             require(maxEntries >= 0) { "maxEntries must be non-negative" }
             var entryCount = 0
+            val names = NameBudget()
             var generation = 0
             val scanLock = Any()
             try {
@@ -148,6 +168,7 @@ class ArchiveReader(pfd: ParcelFileDescriptor) : Closeable {
                         if (++entryCount > maxEntries) {
                             throw IOException("Archive entry limit exceeded ($maxEntries)")
                         }
+                        names.check(next)
                         next to ++generation
                     }
                     if (entry == null) break

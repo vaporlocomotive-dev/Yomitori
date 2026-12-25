@@ -72,6 +72,69 @@ class AlphaWriteBackTest {
     }
 
     @Test
+    fun opaquePngKeepsCallerAlphaFlagAndHiddenTransparencyBecomesWhiteJpeg() = codec { translator ->
+        withImage(alpha = false, density = runtimeDensity()) { source ->
+            val png = encode(translator, "001.png", source)
+            assertArrayEquals(PNG, png.copyOfRange(0, PNG.size))
+            assertEquals(true, source.hasAlpha())
+        }
+        val transparentWithFalseFlag = image(alpha = true).apply {
+            density = 241
+        }
+        try {
+            // Compute the independent straight-pixel oracle before flipping the metadata flag to false;
+            // calling getPixels() after setHasAlpha(false) skips unpremultiply under Skia kOpaque_SkAlphaType.
+            val expectedWhite = whiteFromStraightPixels(transparentWithFalseFlag)
+            transparentWithFalseFlag.setHasAlpha(false)
+            val expectedJpeg = try {
+                compress(expectedWhite, Bitmap.CompressFormat.JPEG)
+            } finally {
+                expectedWhite.recycle()
+            }
+            val jpeg = encode(translator, "001.jpg", transparentWithFalseFlag)
+            assertJpeg(jpeg)
+            assertArrayEquals("Hidden transparency JPEG must composite onto white paper", expectedJpeg, jpeg)
+            decoded(jpeg) { image ->
+                assertTrue("Transparent corner must composite onto white", isWhite(image.getPixel(2, 2)))
+            }
+            assertFalse(
+                "Caller hasAlpha=false must remain unchanged after JPEG encode",
+                transparentWithFalseFlag.hasAlpha(),
+            )
+            assertEquals(241, transparentWithFalseFlag.density)
+
+            val png = encode(translator, "001.png", transparentWithFalseFlag)
+            assertArrayEquals(PNG, png.copyOfRange(0, PNG.size))
+            decoded(png) { image ->
+                assertTrue("PNG must retain real alpha even when caller flag was false", image.hasAlpha())
+                assertTrue(pixels(image).any { Color.alpha(it) == 0 })
+                assertTrue(pixels(image).any { Color.alpha(it) == 128 })
+            }
+            assertFalse(
+                "Caller hasAlpha=false must remain unchanged after PNG encode",
+                transparentWithFalseFlag.hasAlpha(),
+            )
+            assertEquals(241, transparentWithFalseFlag.density)
+
+            val webp = encode(translator, "001.webp", transparentWithFalseFlag)
+            assertEquals("RIFF", webp.copyOfRange(0, 4).toString(Charsets.US_ASCII))
+            assertEquals("WEBP", webp.copyOfRange(8, 12).toString(Charsets.US_ASCII))
+            decoded(webp) { image ->
+                assertTrue("WebP must retain real alpha even when caller flag was false", image.hasAlpha())
+                assertTrue(pixels(image).any { Color.alpha(it) == 0 })
+                assertTrue(pixels(image).any { Color.alpha(it) == 128 })
+            }
+            assertFalse(
+                "Caller hasAlpha=false must remain unchanged after WebP encode",
+                transparentWithFalseFlag.hasAlpha(),
+            )
+            assertEquals(241, transparentWithFalseFlag.density)
+        } finally {
+            transparentWithFalseFlag.recycle()
+        }
+    }
+
+    @Test
     fun pngAndWebpKeepTransparencyAndCallerPixels() = codec { translator ->
         withImage(alpha = true, density = 241) { source ->
             val png = encode(translator, "001.png", source)
@@ -110,8 +173,14 @@ class AlphaWriteBackTest {
     }
 
     private fun encode(translator: PageTranslator, name: String?, source: Bitmap): ByteArray = try {
-        PageTranslator::class.java.getDeclaredMethod("encodePage", String::class.java, Bitmap::class.java)
-            .apply { isAccessible = true }.invoke(translator, name, source) as ByteArray
+        val maxBytes = PageTranslator::class.java.getDeclaredField("MAX_PAGE_BYTES")
+            .apply { isAccessible = true }.getInt(null)
+        PageTranslator::class.java.getDeclaredMethod(
+            "encodePage",
+            String::class.java,
+            Bitmap::class.java,
+            Int::class.javaPrimitiveType,
+        ).apply { isAccessible = true }.invoke(translator, name, source, maxBytes) as ByteArray
     } catch (failure: InvocationTargetException) {
         throw checkNotNull(failure.cause)
     }
