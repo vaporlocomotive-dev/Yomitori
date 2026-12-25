@@ -1,12 +1,12 @@
 name: ⭐ Feature request
-description: Suggest a feature to improve Yakuyomi
+description: Suggest a feature to improve Yomitori
 labels: [feature request]
 body:
   - type: textarea
     id: feature-description
     attributes:
       label: Describe your suggested feature
-      description: How can Yakuyomi be improved?
+      description: How can Yomitori be improved?
       placeholder: |
         Example:
           "It should work like this..."

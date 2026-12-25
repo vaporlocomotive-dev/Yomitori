@@ -35,7 +35,8 @@ class BangumiInterceptor(private val bangumi: Bangumi) : Interceptor {
         return originalRequest.newBuilder()
             .header(
                 "User-Agent",
-                "vaporlocomotive-dev/Yomitori/v${BuildConfig.VERSION_NAME} (Android) (https://github.com/vaporlocomotive-dev/Yomitori)",
+                "vaporlocomotive-dev/Yomitori/v${BuildConfig.VERSION_NAME} (Android) " +
+                    "(https://github.com/vaporlocomotive-dev/Yomitori)",
             )
             .apply {
                 addHeader("Authorization", "Bearer ${currAuth.accessToken}")
